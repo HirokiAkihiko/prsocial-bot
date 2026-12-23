@@ -359,8 +359,32 @@ def discover_web_endpoints(pr_cookies, ua):
         endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*`([^`]+)`", js))
     return scripts, sorted(endpoints)
 
+def web_tasks_dump(pr_cookies, ua):
+    s = session_with(pr_cookies, "https://pr.social/tasks", ua)
+    r = s.get("https://pr.social/tasks", timeout=30)
+    m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
+    if not m:
+        print("cab-data tidak ketemu, status", r.status_code, r.text[:200])
+        return
+    data = json.loads(m.group(1))
+    def walk(obj, path="page", depth=0):
+        if depth > 4:
+            return
+        if isinstance(obj, dict):
+            print(path, "keys:", list(obj.keys())[:25])
+            for k, v in list(obj.items())[:12]:
+                walk(v, path + "." + k, depth + 1)
+        elif isinstance(obj, list):
+            print(path, f"list[{len(obj)}]")
+            if obj:
+                walk(obj[0], path + "[0]", depth + 1)
+    walk(data.get("page", {}))
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--web-tasks", action="store_true",
+                    help="dump struktur data task web")
     ap.add_argument("--discover", action="store_true",
                     help="petakan endpoint web pr.social dari cookie")
     ap.add_argument("--setup", action="store_true",
@@ -372,6 +396,10 @@ def main():
     args = ap.parse_args()
     if args.setup:
         run_setup()
+        return
+    if args.web_tasks:
+        cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
+        web_tasks_dump(load_cookies(os.path.join(BASE, "pr_cookies.txt")), cfg.get("user_agent") or None)
         return
     if args.discover:
         cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
