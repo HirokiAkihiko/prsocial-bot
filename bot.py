@@ -417,7 +417,7 @@ def run_cookie_mode(cfg, max_tasks):
                      if a.get("platform") == "instagram"), None)
         rows = [x for x in page.get("list", {}).get("rows", [])
                 if x.get("platform") == "instagram" and x.get("id") not in seen
-                and any(k in x.get("action", "") for k in ("follow", "like", "comment"))]
+                and x.get("action") in ("follow", "like", "comment")]
         rows.sort(key=lambda x: -x.get("reward", 0))
         if not rows:
             log("Tidak ada task Instagram di halaman ini.")
