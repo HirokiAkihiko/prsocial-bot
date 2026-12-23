@@ -345,6 +345,20 @@ def run_setup():
     print("Lanjut dry-run: python bot.py")
 
 
+
+def discover_web_endpoints(pr_cookies, ua):
+    """Ambil HTML /tasks terautentikasi, unduh script halamannya,
+    ekstrak endpoint ask() untuk mode cookie."""
+    s = session_with(pr_cookies, "https://pr.social/tasks", ua)
+    r = s.get("https://pr.social/tasks", timeout=30)
+    scripts = sorted(set(re.findall(r'/cab/[A-Za-z0-9_.-]+\.js', r.text)))
+    endpoints = set()
+    for src in scripts:
+        js = s.get("https://pr.social" + src, timeout=30).text
+        endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*['\"`]([^'\"`]+)", js))
+        endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*`([^`]+)`", js))
+    return scripts, sorted(endpoints)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--discover", action="store_true",
@@ -473,16 +487,3 @@ if __name__ == "__main__":
 
 
 
-
-def discover_web_endpoints(pr_cookies, ua):
-    """Ambil HTML /tasks terautentikasi, unduh script halamannya,
-    ekstrak endpoint ask() untuk mode cookie."""
-    s = session_with(pr_cookies, "https://pr.social/tasks", ua)
-    r = s.get("https://pr.social/tasks", timeout=30)
-    scripts = sorted(set(re.findall(r'/cab/[A-Za-z0-9_.-]+\.js', r.text)))
-    endpoints = set()
-    for src in scripts:
-        js = s.get("https://pr.social" + src, timeout=30).text
-        endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*['\"`]([^'\"`]+)", js))
-        endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*`([^`]+)`", js))
-    return scripts, sorted(endpoints)
