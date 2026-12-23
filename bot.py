@@ -303,7 +303,36 @@ def run_setup():
     if "sessionid" not in jar:
         sys.exit("Cookie tidak mengandung sessionid. Ulangi setup, salin semua cookie IG.")
     cookie_text = "; ".join(f"{k}={v}" for k, v in jar.items())
-    print(f"Cookie kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
+    print(f"Cookie IG kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
+    print("5. Cookie pr.social (mode cookie, Enter kalau skip): tempel, lalu Enter di baris kosong.")
+    pr_lines = []
+    while True:
+        line = input()
+        if not line.strip() or line.strip() == "END":
+            if pr_lines:
+                break
+            if not line.strip():
+                break
+            continue
+        if not line.strip().startswith("#"):
+            pr_lines.append(line.strip())
+    pr_jar = {}
+    for line in pr_lines:
+        parts = line.split()
+        if len(parts) >= 7 and "pr.social" in parts[0]:
+            pr_jar.setdefault(parts[5], parts[6])
+        else:
+            for pair in line.split(";"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    if v.strip():
+                        pr_jar.setdefault(k.strip(), v.strip())
+    if pr_jar:
+        pr_path = os.path.join(BASE, "pr_cookies.txt")
+        with open(pr_path, "w", encoding="utf-8") as f:
+            f.write("; ".join(f"{k}={v}" for k, v in pr_jar.items()) + "\n")
+        os.chmod(pr_path, 0o600)
+        print(f"Cookie pr.social kebaca: {len(pr_jar)} item")
     cfg = {"api_token": token, "ig_username": username, "user_agent": ua,
            "ig_cookie_file": "ig_cookies.txt",
            "daily_target_min": 50, "daily_target_max": 80}
@@ -320,6 +349,8 @@ def run_setup():
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--discover", action="store_true",
+                    help="petakan endpoint web pr.social dari cookie")
     ap.add_argument("--setup", action="store_true",
                     help="isi token, username, cookie satu per satu")
     ap.add_argument("--live", action="store_true",
@@ -329,6 +360,15 @@ def main():
     args = ap.parse_args()
     if args.setup:
         run_setup()
+        return
+    if args.discover:
+        cfg = load_config()
+        pr = load_cookies(os.path.join(BASE, "pr_cookies.txt"))
+        scripts, endpoints = discover_web_endpoints(pr, cfg.get("user_agent") or None)
+        print("Script halaman:", scripts)
+        print("Endpoint:")
+        for e in endpoints:
+            print(" ", e)
         return
 
     cfg = json.load(open(CFG_PATH, encoding="utf-8")) if os.path.isfile(CFG_PATH) else {}
@@ -434,3 +474,17 @@ if __name__ == "__main__":
     main()
 
 
+
+
+def discover_web_endpoints(pr_cookies, ua):
+    """Ambil HTML /tasks terautentikasi, unduh script halamannya,
+    ekstrak endpoint ask() untuk mode cookie."""
+    s = session_with(pr_cookies, "https://pr.social/tasks", ua)
+    r = s.get("https://pr.social/tasks", timeout=30)
+    scripts = sorted(set(re.findall(r'/cab/[A-Za-z0-9_.-]+\.js', r.text)))
+    endpoints = set()
+    for src in scripts:
+        js = s.get("https://pr.social" + src, timeout=30).text
+        endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*['\"`]([^'\"`]+)", js))
+        endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*`([^`]+)`", js))
+    return scripts, sorted(endpoints)
