@@ -57,9 +57,9 @@ def load_cookies(path):
     return jar
 
 
-def session_with(cookies, referer):
+def session_with(cookies, referer, ua=None):
     s = requests.Session()
-    s.headers.update({"User-Agent": UA, "Referer": referer,
+    s.headers.update({"User-Agent": ua or UA, "Referer": referer,
                       "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"})
     for k, v in cookies.items():
         s.cookies.set(k, v)
@@ -71,8 +71,8 @@ class Shield(Exception):
 
 
 class Instagram:
-    def __init__(self, cookies):
-        self.s = session_with(cookies, "https://www.instagram.com/")
+    def __init__(self, cookies, ua=None):
+        self.s = session_with(cookies, "https://www.instagram.com/", ua)
         self.csrf = cookies.get("csrftoken", "")
         self.user_id = cookies.get("ds_user_id", "")
 
@@ -222,7 +222,8 @@ def run_setup():
     if not token.startswith("prsa_"):
         print("Peringatan: token biasanya diawali prsa_")
     username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
-    print("3. Cookie Instagram: tempel sekarang.")
+    ua = input("3. User-Agent browser tempat ambil cookie (tempel, Enter kalau tidak tahu): ").strip()
+    print("4. Cookie Instagram: tempel sekarang.")
     print("   Format header satu baris, atau Netscape banyak baris.")
     print("   Selesai tempel, tekan Enter di baris kosong.")
     lines = []
@@ -254,7 +255,7 @@ def run_setup():
         sys.exit("Cookie tidak mengandung sessionid. Ulangi setup, salin semua cookie IG.")
     cookie_text = "; ".join(f"{k}={v}" for k, v in jar.items())
     print(f"Cookie kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
-    cfg = {"api_token": token, "ig_username": username,
+    cfg = {"api_token": token, "ig_username": username, "user_agent": ua,
            "ig_cookie_file": "ig_cookies.txt",
            "daily_target_min": 50, "daily_target_max": 80}
     with open(CFG_PATH, "w", encoding="utf-8") as f:
@@ -282,7 +283,7 @@ def main():
         return
 
     cfg = json.load(open(CFG_PATH, encoding="utf-8")) if os.path.isfile(CFG_PATH) else {}
-    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))))
+    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), cfg.get("user_agent") or None)
     token = cfg.get("api_token", "")
     api = PrSocialAPI(token) if token and "GANTI" not in token else None
 
