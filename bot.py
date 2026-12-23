@@ -97,20 +97,33 @@ class Instagram:
                 f.write("; ".join(f"{k}={v}" for k, v in jar.items()) + "\n")
             os.chmod(path, 0o600)
 
-    def check(self):
-        # pemanasan: buka homepage dulu seperti browser asli
+    def check(self, username=None):
         try:
             self.s.get("https://www.instagram.com/", timeout=30)
         except requests.RequestException:
             pass
         r = self.s.get("https://www.instagram.com/api/v1/accounts/current_user/",
                        headers=self._headers(), timeout=30)
-        if r.status_code != 200:
-            return f"GAGAL HTTP {r.status_code}: {r.text[:160]}"
-        try:
-            return r.json().get("user", {}).get("username") or f"GAGAL: {r.text[:160]}"
-        except ValueError:
-            return "GAGAL: respons bukan JSON (halaman login/challenge)"
+        if r.status_code == 200:
+            try:
+                name = r.json().get("user", {}).get("username")
+                if name:
+                    return name
+            except ValueError:
+                pass
+        first = f"current_user HTTP {r.status_code}: {r.text[:120]}"
+        if username:
+            r2 = self.s.get("https://www.instagram.com/api/v1/users/web_profile_info/",
+                            params={"username": username},
+                            headers=self._headers(), timeout=30)
+            if r2.status_code == 200:
+                try:
+                    u = r2.json()["data"]["user"]
+                    return f"{u['username']} (via profil, {first})"
+                except (ValueError, KeyError, TypeError):
+                    pass
+            return f"GAGAL {first} | profil HTTP {r2.status_code}: {r2.text[:120]}"
+        return f"GAGAL {first}"
 
     def _guard(self, r):
         body = r.text[:2000]
@@ -304,7 +317,7 @@ def main():
     api = PrSocialAPI(token) if token and "GANTI" not in token else None
 
     log(f"Mode: {'LIVE' if args.live else 'DRY-RUN'}")
-    me = ig.check()
+    me = ig.check(cfg.get('ig_username'))
     ig.sync_cookies(os.path.join(BASE, cfg.get('ig_cookie_file', 'ig_cookies.txt')))
     log(f"Instagram: {me}")
     if api:
@@ -326,7 +339,7 @@ def main():
     if not args.live:
         log("Dry-run selesai. Tambahkan --live untuk eksekusi.")
         return
-    if not me or not api or not svcs:
+    if not me or me.startswith('GAGAL') or not api or not svcs:
         log("Berhenti: cookie IG / API token / service belum siap.")
         return
 
