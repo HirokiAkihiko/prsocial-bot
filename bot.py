@@ -393,8 +393,86 @@ def web_tasks_dump(pr_cookies, ua):
         print("item1:", str(lst[1])[:400] if len(lst) > 1 else '-')
 
 
+COMMENTS = ["Keren banget ini", "Mantap, suka banget", "Bagus sekali postingannya",
+            "Wah keren, lanjutkan", "Suka banget sama ini", "Top banget ini"]
+
+def run_cookie_mode(cfg, max_tasks):
+    ua = cfg.get("user_agent") or random_android_ua()
+    pr = session_with(load_cookies(os.path.join(BASE, "pr_cookies.txt")),
+                      "https://pr.social/tasks", ua)
+    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
+    username = cfg.get("ig_username")
+    done, seen = 0, set()
+    while done < max_tasks:
+        r = pr.get("https://pr.social/tasks", timeout=30)
+        m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
+        if not m:
+            log(f"Gagal ambil daftar task, status {r.status_code}")
+            return
+        page = json.loads(m.group(1)).get("page", {})
+        acct = next((a for a in page.get("accounts", [])
+                     if a.get("platform") == "instagram"), None)
+        rows = [x for x in page.get("list", {}).get("rows", [])
+                if x.get("platform") == "instagram" and x.get("id") not in seen
+                and any(k in x.get("action", "") for k in ("follow", "like", "comment"))]
+        rows.sort(key=lambda x: -x.get("reward", 0))
+        if not rows:
+            log("Tidak ada task Instagram di halaman ini.")
+            return
+        task = rows[0]
+        seen.add(task["id"])
+        log(f"Task {task['action']} reward ${task.get('reward')} id {task['id']}")
+        body = {"social_account_id": acct["id"]} if acct else {}
+        start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start", json=body, timeout=30)
+        log(f"Start HTTP {start.status_code}: {start.text[:400]}")
+        if start.status_code != 200:
+            continue
+        try:
+            detail = start.json()
+        except ValueError:
+            detail = {}
+        blob = json.dumps(detail) + json.dumps(task)
+        urls = re.findall(r'https?://(?:www\.)?instagram\.com/[^"\s]+', blob)
+        target = task.get("target") or (urls[0] if urls else "")
+        log(f"Target: {target}")
+        ok = False
+        try:
+            if "follow" in task["action"]:
+                name = target.rstrip("/").split("/")[-1].lstrip("@")
+                ok = ig.follow(name)
+            elif "like" in task["action"] or "comment" in task["action"]:
+                code = target.rstrip("/").split("/")[-1]
+                mid = shortcode_to_media_id(code)
+                if "comment" in task["action"]:
+                    text = detail.get("comment") or task.get("comment") or random.choice(COMMENTS)
+                    ok = ig.comment(mid, text)
+                else:
+                    ok = ig.like(mid)
+        except Shield as e:
+            log(f"SHIELD IG: {e}. Berhenti total, task dibatalkan.")
+            pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
+            return
+        log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'}")
+        if not ok:
+            pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
+            continue
+        delay = random.randint(20, 40)
+        log(f"Tunggu {delay} detik sebelum check...")
+        time.sleep(delay)
+        check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check", json={}, timeout=30)
+        log(f"Check HTTP {check.status_code}: {check.text[:400]}")
+        done += 1
+        if done < max_tasks:
+            rest = random.randint(55, 85)
+            log(f"Jeda antar task {rest} detik...")
+            time.sleep(rest)
+    log(f"Mode cookie selesai. Task dikerjakan: {done}")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--cookie-live", action="store_true",
+                    help="mode cookie web pr.social")
     ap.add_argument("--web-tasks", action="store_true",
                     help="dump struktur data task web")
     ap.add_argument("--discover", action="store_true",
@@ -408,6 +486,10 @@ def main():
     args = ap.parse_args()
     if args.setup:
         run_setup()
+        return
+    if args.cookie_live:
+        cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
+        run_cookie_mode(cfg, args.max_tasks or 3)
         return
     if args.web_tasks:
         cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
