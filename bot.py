@@ -220,18 +220,22 @@ def run_setup():
     lines = []
     while True:
         line = input()
-        if not line.strip() or line.strip() == "END":
-            if lines:
+        stripped = line.strip()
+        if stripped == "END":
+            break
+        if not stripped or stripped.startswith("#"):
+            # baris kosong di tengah paste Netscape jangan mengakhiri input;
+            # selesai hanya kalau sessionid sudah masuk
+            if any("sessionid" in l for l in lines):
                 break
             continue
-        lines.append(line.strip())
+        lines.append(stripped)
     # Normalisasi: terima header / Netscape, buang duplikat (paste dobel di Termux)
     jar = {}
     for line in lines:
-        if "\t" in line:
-            parts = line.split("\t")
-            if len(parts) >= 7 and parts[6].strip():
-                jar.setdefault(parts[5].strip(), parts[6].strip())
+        parts = line.split()
+        if len(parts) >= 7 and parts[0].endswith("instagram.com"):
+            jar.setdefault(parts[5], parts[6])
         else:
             for pair in line.split(";"):
                 if "=" in pair:
