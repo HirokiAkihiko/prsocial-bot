@@ -1,3 +1,5 @@
+permissions:
+  contents: write
 name: windows-exe
 on:
   workflow_dispatch:
@@ -21,3 +23,8 @@ jobs:
         with:
           name: prsocial-bot-exe
           path: dist/prsocial-bot.exe
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/prsocial-bot.exe
