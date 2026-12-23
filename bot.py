@@ -5,7 +5,7 @@ Kode terbuka, cookie tidak pernah dikirim ke mana pun selain pr.social
 dan instagram.com. Mode default DRY-RUN (tidak eksekusi apa pun).
 Jalankan beneran: python bot.py --live
 """
-import argparse, json, os, random, re, sys, time
+import argparse, getpass, json, os, random, re, sys, time
 from datetime import datetime
 
 try:
@@ -206,13 +206,52 @@ def target_username(url):
     return m.group(1) if m else None
 
 
+
+def run_setup():
+    print("=== Setup Bot PR.SOCIAL ===")
+    print("Isi satu per satu, tekan Enter tiap selesai.\n")
+    token = getpass.getpass("1. API key pr.social (prsa_..., tidak tampil di layar): ").strip()
+    if not token.startswith("prsa_"):
+        print("Peringatan: token biasanya diawali prsa_")
+    username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
+    print("3. Cookie Instagram: tempel sekarang.")
+    print("   Format header satu baris, atau Netscape banyak baris.")
+    print("   Selesai tempel, tekan Enter di baris kosong.")
+    lines = []
+    while True:
+        line = input()
+        if not line.strip():
+            break
+        lines.append(line)
+    cookie_text = "\n".join(lines).strip()
+    if "sessionid" not in cookie_text:
+        sys.exit("Cookie tidak mengandung sessionid. Ulangi setup, salin semua cookie IG.")
+    cfg = {"api_token": token, "ig_username": username,
+           "ig_cookie_file": "ig_cookies.txt",
+           "daily_target_min": 50, "daily_target_max": 80}
+    with open(CFG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+    os.chmod(CFG_PATH, 0o600)
+    cookie_path = os.path.join(BASE, "ig_cookies.txt")
+    with open(cookie_path, "w", encoding="utf-8") as f:
+        f.write(cookie_text + "\n")
+    os.chmod(cookie_path, 0o600)
+    print("\nBeres. config.json dan ig_cookies.txt tersimpan terkunci.")
+    print("Lanjut dry-run: python bot.py")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--setup", action="store_true",
+                    help="isi token, username, cookie satu per satu")
     ap.add_argument("--live", action="store_true",
                     help="eksekusi beneran (default dry-run)")
     ap.add_argument("--max-tasks", type=int, default=0,
                     help="batasi jumlah task (buat test, mis. 3)")
     args = ap.parse_args()
+    if args.setup:
+        run_setup()
+        return
 
     cfg = json.load(open(CFG_PATH, encoding="utf-8")) if os.path.isfile(CFG_PATH) else {}
     ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))))
