@@ -24,6 +24,6 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: apk-v1
-          name: Bot PR.SOCIAL APK v1
+          tag_name: apk-v2
+          name: Bot PR.SOCIAL APK v2
           files: prsocial-bot.apk

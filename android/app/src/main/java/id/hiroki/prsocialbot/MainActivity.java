@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
 
         apiKeyInput = new EditText(this);
         apiKeyInput.setHint("API key pr.social (prsa_...)");
+        apiKeyInput.setInputType(129); // password, tidak tampil di layar
         apiKeyInput.setText(prefs.getString("api_key", ""));
         root.addView(apiKeyInput);
 
@@ -147,7 +148,7 @@ public class MainActivity extends Activity {
         final String[] ua = {""};
         runOnUiThread(() -> ua[0] = web.getSettings().getUserAgentString());
         try { Thread.sleep(150); } catch (InterruptedException ignored) { }
-        return ua[0];
+        return ua[0].replace("; wv", ""); // samarkan tanda WebView
     }
 
     private static class Resp { int code; String body; }
@@ -158,6 +159,13 @@ public class MainActivity extends Activity {
         conn.setConnectTimeout(30000); conn.setReadTimeout(30000);
         conn.setRequestProperty("User-Agent", ua);
         conn.setRequestProperty("Accept-Language", "id-ID,id;q=0.9,en;q=0.8");
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/(\\d+)").matcher(ua);
+        if (m.find()) {
+            String v = m.group(1);
+            conn.setRequestProperty("sec-ch-ua", "\"Chromium\";v=\"" + v + "\", \"Google Chrome\";v=\"" + v + "\", \"Not-A.Brand\";v=\"99\"");
+            conn.setRequestProperty("sec-ch-ua-mobile", "?1");
+            conn.setRequestProperty("sec-ch-ua-platform", "\"Android\"");
+        }
         if (cookies != null && !cookies.isEmpty()) conn.setRequestProperty("Cookie", cookies);
         if (igHeaders) {
             conn.setRequestProperty("X-CSRFToken", cookieValue(cookies, "csrftoken"));
@@ -199,7 +207,12 @@ public class MainActivity extends Activity {
                 String name = new JSONObject(r.body).getJSONObject("user").getString("username");
                 log("Instagram OK: @" + name);
             } else {
-                log("Instagram GAGAL HTTP " + r.code + ": " + r.body.substring(0, Math.min(160, r.body.length())));
+                log("current_user GAGAL HTTP " + r.code + ": " + r.body.substring(0, Math.min(120, r.body.length())));
+                String uname = usernameInput.getText().toString().trim().replace("@", "");
+                Resp r2 = http("GET", "https://www.instagram.com/api/v1/users/web_profile_info/?username=" + uname,
+                        null, cookies, userAgent(), true);
+                if (r2.code == 200) log("Instagram OK via profil: @" + uname);
+                else log("profil GAGAL HTTP " + r2.code + ": " + r2.body.substring(0, Math.min(120, r2.body.length())));
             }
             log("pr.social services: " + api("GET", "/services", null).substring(0, 200));
         } catch (Exception e) { log("Error cek: " + e.getMessage()); }
