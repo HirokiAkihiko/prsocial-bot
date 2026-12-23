@@ -57,6 +57,25 @@ def load_cookies(path):
     return jar
 
 
+
+ANDROID_UAS = [
+    "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; SM-A546E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.6367.82 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 13; 2211133C) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.6045.193 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.6422.165 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 12; Redmi Note 11 Pro 5G) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.5993.80 Mobile Safari/537.36",
+]
+
+def random_android_ua():
+    try:
+        from j4useragent import UserAgent
+        ua = UserAgent().random
+        if "Android" in ua:
+            return ua
+    except Exception:
+        pass
+    return random.choice(ANDROID_UAS)
+
 def session_with(cookies, referer, ua=None):
     s = requests.Session()
     ua = ua or UA
@@ -251,7 +270,8 @@ def run_setup():
     if not token.startswith("prsa_"):
         print("Peringatan: token biasanya diawali prsa_")
     username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
-    ua = input("3. User-Agent browser tempat ambil cookie (tempel, Enter kalau tidak tahu): ").strip()
+    ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
+    print(f"User-Agent dipakai: {ua}")
     print("4. Cookie Instagram: tempel sekarang.")
     print("   Format header satu baris, atau Netscape banyak baris.")
     print("   Selesai tempel, tekan Enter di baris kosong.")
