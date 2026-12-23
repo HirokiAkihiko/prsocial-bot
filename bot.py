@@ -59,8 +59,17 @@ def load_cookies(path):
 
 def session_with(cookies, referer, ua=None):
     s = requests.Session()
-    s.headers.update({"User-Agent": ua or UA, "Referer": referer,
-                      "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"})
+    ua = ua or UA
+    headers = {"User-Agent": ua, "Referer": referer,
+               "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"}
+    m = re.search(r"Chrome/(\d+)", ua)
+    if m and "Android" in ua:  # Client Hints sinkron dengan UA Android
+        v = m.group(1)
+        headers.update({
+            "sec-ch-ua": f'"Chromium";v="{v}", "Google Chrome";v="{v}", "Not-A.Brand";v="99"',
+            "sec-ch-ua-mobile": "?1",
+            "sec-ch-ua-platform": '"Android"'})
+    s.headers.update(headers)
     for k, v in cookies.items():
         s.cookies.set(k, v)
     return s
@@ -80,6 +89,13 @@ class Instagram:
         return {"X-CSRFToken": self.csrf, "X-IG-App-ID": "936619743392459",
                 "X-Requested-With": "XMLHttpRequest",
                 "Origin": "https://www.instagram.com"}
+
+    def sync_cookies(self, path):
+        jar = {c.name: c.value for c in self.s.cookies if c.value}
+        if "sessionid" in jar:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("; ".join(f"{k}={v}" for k, v in jar.items()) + "\n")
+            os.chmod(path, 0o600)
 
     def check(self):
         # pemanasan: buka homepage dulu seperti browser asli
