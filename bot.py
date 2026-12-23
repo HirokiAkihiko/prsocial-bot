@@ -272,7 +272,7 @@ def run_setup():
     print(f"User-Agent dipakai: {ua}")
     print("4. Cookie Instagram: tempel sekarang.")
     print("   Format header satu baris, atau Netscape banyak baris.")
-    print("   Selesai tempel, tekan Enter di baris kosong.")
+    print("   Selesai tempel, tekan Enter sekali lagi. Kalau macet, ketik END lalu Enter.")
     lines = []
     while True:
         line = input()
@@ -282,7 +282,7 @@ def run_setup():
         if not stripped or stripped.startswith("#"):
             # baris kosong di tengah paste Netscape jangan mengakhiri input;
             # selesai hanya kalau sessionid sudah masuk
-            if any("sessionid" in l for l in lines):
+            if lines:
                 break
             continue
         lines.append(stripped)
