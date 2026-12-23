@@ -156,7 +156,10 @@ class Instagram:
         r = self._guard(self.s.get(
             "https://www.instagram.com/api/v1/users/web_profile_info/",
             params={"username": username}, headers=self._headers(), timeout=30))
-        return r.json()["data"]["user"]["id"]
+        try:
+            return r.json()["data"]["user"]["id"]
+        except (ValueError, KeyError, TypeError):
+            raise Shield(f"profil HTTP {r.status_code}: {r.text[:120]}")
 
     def follow(self, username):
         uid = self.user_id_of(username)
@@ -426,6 +429,7 @@ def run_cookie_mode(cfg, max_tasks):
         start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start", json=body, timeout=30)
         log(f"Start HTTP {start.status_code}: {start.text[:400]}")
         if start.status_code != 200:
+            time.sleep(random.randint(5, 12))
             continue
         try:
             detail = start.json()
