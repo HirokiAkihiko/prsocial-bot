@@ -378,7 +378,19 @@ def web_tasks_dump(pr_cookies, ua):
             print(path, f"list[{len(obj)}]")
             if obj:
                 walk(obj[0], path + "[0]", depth + 1)
-    walk(data.get("page", {}))
+    page = data.get("page", {})
+    print("accounts:", page.get("accounts"))
+    print("active:", str(page.get("active"))[:500])
+    lst = page.get("list") or []
+    print("list type:", type(lst).__name__, "len:", len(lst) if hasattr(lst, '__len__') else '-')
+    if isinstance(lst, dict):
+        print("list keys:", list(lst.keys())[:25])
+        for k, v in lst.items():
+            if isinstance(v, list) and v:
+                print(k, "list", len(v), "item0:", str(v[0])[:600])
+    elif lst:
+        print("item0:", str(lst[0])[:800])
+        print("item1:", str(lst[1])[:400] if len(lst) > 1 else '-')
 
 
 def main():
