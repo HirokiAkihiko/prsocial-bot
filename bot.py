@@ -360,7 +360,7 @@ def main():
         run_setup()
         return
     if args.discover:
-        cfg = load_config()
+        cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
         pr = load_cookies(os.path.join(BASE, "pr_cookies.txt"))
         scripts, endpoints = discover_web_endpoints(pr, cfg.get("user_agent") or None)
         print("Script halaman:", scripts)
