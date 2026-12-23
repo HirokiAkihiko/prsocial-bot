@@ -473,6 +473,61 @@ def run_cookie_mode(cfg, max_tasks):
     log(f"Mode cookie selesai. Task dikerjakan: {done}")
 
 
+LICENSE_SECRET = "ganti-secret-ini-sebelum-jual"
+LICENSE_FILE = os.path.join(BASE, "license.txt")
+
+def device_id():
+    import hashlib, platform
+    raw = platform.node() + platform.machine() + os.path.expanduser("~")
+    return hashlib.sha256(raw.encode()).hexdigest()[:12].upper()
+
+def valid_key(key):
+    import hashlib, hmac
+    parts = key.strip().upper().split("-")
+    if len(parts) != 3 or parts[0] != device_id():
+        return False
+    try:
+        days = int(parts[1])
+    except ValueError:
+        return False
+    sig = hmac.new(LICENSE_SECRET.encode(), f"{parts[0]}-{days}".encode(),
+                   hashlib.sha256).hexdigest()[:10].upper()
+    if not hmac.compare_digest(sig, parts[2]):
+        return False
+    return days
+
+def check_license():
+    if os.path.exists(LICENSE_FILE):
+        key = open(LICENSE_FILE).read().strip()
+        days = valid_key(key)
+        if days:
+            meta_path = LICENSE_FILE + ".json"
+            now = int(time.time())
+            if os.path.exists(meta_path):
+                meta = json.load(open(meta_path))
+            else:
+                meta = {"start": now, "days": days}
+                json.dump(meta, open(meta_path, "w"))
+            if now < meta["start"] + meta["days"] * 86400:
+                return True
+            log("Lisensi kedaluwarsa.")
+        else:
+            log("Lisensi tidak valid untuk perangkat ini.")
+    print(f"Device ID: {device_id()}")
+    print("Kirim Device ID ke penjual, lalu tempel key di sini:")
+    key = input("Key: ").strip()
+    if valid_key(key):
+        open(LICENSE_FILE, "w").write(key)
+        try:
+            os.chmod(LICENSE_FILE, 0o600)
+        except OSError:
+            pass
+        print("Lisensi aktif.")
+        return True
+    print("Key salah.")
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cookie-live", action="store_true",
@@ -488,6 +543,8 @@ def main():
     ap.add_argument("--max-tasks", type=int, default=0,
                     help="batasi jumlah task (buat test, mis. 3)")
     args = ap.parse_args()
+    if os.environ.get('PRBOT_LICENSE') == '1' and not check_license():
+        return
     if args.setup:
         run_setup()
         return

@@ -4,3 +4,5 @@ pr_cookies.txt
 history.log
 __pycache__/
 .secrets/
+dist/
+license.txt*
