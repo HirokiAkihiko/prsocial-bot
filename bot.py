@@ -306,14 +306,14 @@ def run_setup():
     pr_lines = []
     while True:
         line = input()
-        if not line.strip() or line.strip() == "END":
+        stripped = line.strip()
+        if stripped == "END":
+            break
+        if not stripped or stripped.startswith("#"):
             if pr_lines:
                 break
-            if not line.strip():
-                break
             continue
-        if not line.strip().startswith("#"):
-            pr_lines.append(line.strip())
+        pr_lines.append(stripped)
     pr_jar = {}
     for line in pr_lines:
         parts = line.split()
