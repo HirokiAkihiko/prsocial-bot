@@ -220,12 +220,28 @@ def run_setup():
     lines = []
     while True:
         line = input()
-        if not line.strip():
-            break
-        lines.append(line)
-    cookie_text = "\n".join(lines).strip()
-    if "sessionid" not in cookie_text:
+        if not line.strip() or line.strip() == "END":
+            if lines:
+                break
+            continue
+        lines.append(line.strip())
+    # Normalisasi: terima header / Netscape, buang duplikat (paste dobel di Termux)
+    jar = {}
+    for line in lines:
+        if "\t" in line:
+            parts = line.split("\t")
+            if len(parts) >= 7 and parts[6].strip():
+                jar.setdefault(parts[5].strip(), parts[6].strip())
+        else:
+            for pair in line.split(";"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    if v.strip():
+                        jar.setdefault(k.strip(), v.strip())
+    if "sessionid" not in jar:
         sys.exit("Cookie tidak mengandung sessionid. Ulangi setup, salin semua cookie IG.")
+    cookie_text = "; ".join(f"{k}={v}" for k, v in jar.items())
+    print(f"Cookie kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
     cfg = {"api_token": token, "ig_username": username,
            "ig_cookie_file": "ig_cookies.txt",
            "daily_target_min": 50, "daily_target_max": 80}
