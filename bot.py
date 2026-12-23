@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Bot PR.SOCIAL milik sendiri: cookie pr.social + cookie Instagram.
+
+Kode terbuka, cookie tidak pernah dikirim ke mana pun selain pr.social
+dan instagram.com. Mode default DRY-RUN (tidak eksekusi apa pun).
+Jalankan beneran: python bot.py --live
+"""
+import argparse, json, os, random, re, sys, time
+from datetime import datetime
+
+try:
+    import requests
+except ImportError:
+    sys.exit("Install dulu: pip install requests")
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(BASE, "config.json")
+LOG_PATH = os.path.join(BASE, "history.log")
+
+DELAYS = {"follow": (55, 85), "comment": (45, 70), "like": (25, 42)}
+REST_EVERY = 20          # task per sesi sebelum istirahat
+REST_SECONDS = 30 * 60   # 30 menit
+DAILY_TARGET = (50, 80)  # berhenti di angka acak dalam rentang ini
+
+UA = ("Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36")
+
+
+def log(msg):
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    print(line, flush=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def load_cookies(path):
+    """Baca cookie format header (a=b; c=d) atau Netscape cookies.txt."""
+    if not os.path.isfile(path):
+        sys.exit(f"File cookie tidak ada: {path}")
+    text = open(path, encoding="utf-8").read().strip()
+    jar = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "\t" in line:  # Netscape
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                jar[parts[5]] = parts[6]
+        else:  # header
+            for pair in line.split(";"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    jar[k.strip()] = v.strip()
+    if not jar:
+        sys.exit(f"Tidak ada cookie terbaca dari {path}")
+    return jar
+
+
+def session_with(cookies, referer):
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA, "Referer": referer,
+                      "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"})
+    for k, v in cookies.items():
+        s.cookies.set(k, v)
+    return s
+
+
+class Shield(Exception):
+    """Instagram memberi sinyal berhenti: feedback_required/checkpoint/block."""
+
+
+class Instagram:
+    def __init__(self, cookies):
+        self.s = session_with(cookies, "https://www.instagram.com/")
+        self.csrf = cookies.get("csrftoken", "")
+        self.user_id = cookies.get("ds_user_id", "")
+
+    def _headers(self):
+        return {"X-CSRFToken": self.csrf, "X-IG-App-ID": "936619743392459",
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "https://www.instagram.com"}
+
+    def check(self):
+        r = self.s.get("https://www.instagram.com/api/v1/accounts/current_user/",
+                       headers=self._headers(), timeout=30)
+        if r.status_code != 200:
+            return None
+        return r.json().get("user", {}).get("username")
+
+    def _guard(self, r):
+        body = r.text[:2000]
+        for sig in ("feedback_required", "checkpoint_required",
+                    "action blocked", "challenge_required"):
+            if sig in body:
+                raise Shield(sig)
+        return r
+
+    def user_id_of(self, username):
+        r = self._guard(self.s.get(
+            "https://www.instagram.com/api/v1/users/web_profile_info/",
+            params={"username": username}, headers=self._headers(), timeout=30))
+        return r.json()["data"]["user"]["id"]
+
+    def follow(self, username):
+        uid = self.user_id_of(username)
+        r = self._guard(self.s.post(
+            f"https://www.instagram.com/api/v1/friendships/create/{uid}/",
+            headers=self._headers(), timeout=30))
+        return r.status_code == 200
+
+    def like(self, media_id):
+        r = self._guard(self.s.post(
+            f"https://www.instagram.com/api/v1/media/{media_id}/like/",
+            headers=self._headers(), timeout=30))
+        return r.status_code == 200
+
+    def comment(self, media_id, text):
+        r = self._guard(self.s.post(
+            f"https://www.instagram.com/api/v1/media/{media_id}/comment/",
+            data={"comment_text": text}, headers=self._headers(), timeout=30))
+        return r.status_code == 200
+
+
+class PrSocial:
+    """Klien cookie pr.social. Endpoint task diisi dari hasil pemetaan
+    dashboard (config.json -> prsocial_endpoints)."""
+
+    def __init__(self, cookies, endpoints):
+        self.s = session_with(cookies, "https://pr.social/dashboard")
+        self.ep = endpoints
+
+    def check(self):
+        r = self.s.get("https://pr.social/dashboard", timeout=30)
+        if "hiroki_akihiko" in r.text or "/logout" in r.text:
+            m = re.search(r"\$(\d+\.\d{4})", r.text)
+            return m.group(1) if m else "login ok"
+        return None
+
+    def tasks(self):
+        url = self.ep.get("tasks")
+        if not url:
+            raise RuntimeError("endpoint tasks belum diisi di config.json")
+        r = self.s.get(url, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def report(self, task_id):
+        url = self.ep.get("report")
+        if not url:
+            raise RuntimeError("endpoint report belum diisi di config.json")
+        r = self.s.post(url, json={"task_id": task_id}, timeout=30)
+        return r.status_code == 200
+
+
+class PrSocialAPI:
+    """API resmi operator-bot: api.pr.social/api/v1 (token prsa_...).
+    Token hanya dibaca dari config.json lokal, tidak pernah dicetak."""
+
+    BASE = "https://api.pr.social/api/v1"
+
+    def __init__(self, token):
+        self.token = token
+        self.s = requests.Session()
+        self.s.headers.update({"User-Agent": UA})
+
+    def _call(self, method, path, **kw):
+        r = self.s.request(method, self.BASE + path,
+                           params={"api_token": self.token}, timeout=30, **kw)
+        data = r.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"{path}: {data['error']} retry_after={data.get('retry_after')}")
+        return data
+
+    def services(self):
+        return self._call("GET", "/services").get("services", [])
+
+    def add_account(self, platform, username):
+        return self._call("POST", "/accounts/add",
+                          json={"platform": platform, "usernames": [username]})
+
+    def confirm_state(self, username):
+        return self._call("GET", "/accounts/confirm",
+                          params={"usernames": username})
+
+    def get_orders(self, service_id, count=1):
+        return self._call("POST", "/getOrders",
+                          json={"service_id": service_id, "count": count})
+
+    def report(self, order_id, account):
+        return self._call("POST", "/report",
+                          json={"reports": [{"order_id": order_id,
+                                             "account": account}]})
+
+
+def shortcode_to_media_id(code):
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    mid = 0
+    for c in code:
+        mid = mid * 64 + alpha.index(c)
+    return mid
+
+
+def target_username(url):
+    m = re.search(r"instagram\.com/(?:p/|reel/)?([A-Za-z0-9._]+)", url or "")
+    return m.group(1) if m else None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true",
+                    help="eksekusi beneran (default dry-run)")
+    ap.add_argument("--max-tasks", type=int, default=0,
+                    help="batasi jumlah task (buat test, mis. 3)")
+    args = ap.parse_args()
+
+    cfg = json.load(open(CFG_PATH, encoding="utf-8")) if os.path.isfile(CFG_PATH) else {}
+    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))))
+    token = cfg.get("api_token", "")
+    api = PrSocialAPI(token) if token and "GANTI" not in token else None
+
+    log(f"Mode: {'LIVE' if args.live else 'DRY-RUN'}")
+    me = ig.check()
+    log(f"Instagram: {me or 'COOKIE MATI / kena blokir'}")
+    if api:
+        try:
+            svcs = [s for s in api.services()
+                    if s.get("platform") == "instagram"
+                    and s.get("action") in ("follow", "like")
+                    and s.get("available", 0) > 0]
+            svcs.sort(key=lambda s: s.get("reward", 0), reverse=True)
+            for s in svcs[:5]:
+                log(f"Service {s['service_id']} {s['action']} "
+                    f"${s.get('reward')} tersedia {s.get('available')}")
+        except Exception as e:
+            log(f"API pr.social gagal: {e}")
+            svcs = []
+    else:
+        log("api_token belum diisi di config.json")
+        svcs = []
+    if not args.live:
+        log("Dry-run selesai. Tambahkan --live untuk eksekusi.")
+        return
+    if not me or not api or not svcs:
+        log("Berhenti: cookie IG / API token / service belum siap.")
+        return
+
+    username = cfg.get("ig_username") or me
+    log(f"Link akun @{username}: {api.add_account('instagram', username)}")
+    state = api.confirm_state(username)
+    log(f"Status confirm: {state}")
+    accts = state.get("accounts", [])
+    if accts and accts[0].get("state") != "confirmed":
+        got = api._call("GET", "/accounts/confirm",
+                        params={"usernames": username, "post": "1"})
+        log(f"Confirm detail: {got}")
+        for a in got.get("accounts", []):
+            if a.get("post_url"):
+                mid = shortcode_to_media_id(a["post_url"].rstrip("/").split("/")[-1])
+                log(f"Like postingan penanda {a['post_url']} ...")
+                try:
+                    log(f"Hasil like penanda: {ig.like(mid)}")
+                except Shield as e:
+                    log(f"SHIELD saat confirm: {e}")
+                    return
+                time.sleep(20)
+                log(f"Status confirm sesudah like: {api.confirm_state(username)}")
+
+    target = args.max_tasks or random.randint(cfg.get("daily_target_min", 50),
+                            cfg.get("daily_target_max", 80))
+    done = 0
+    log(f"Target hari ini: {target} task")
+    while done < target:
+        progressed = False
+        for svc in svcs:
+            if done >= target:
+                break
+            try:
+                got = api.get_orders(svc["service_id"], count=1)
+            except RuntimeError as e:
+                log(str(e))
+                time.sleep(60)
+                continue
+            for order in got.get("orders", []):
+                kind = svc["action"]
+                tgt = target_username(order.get("url", ""))
+                try:
+                    if kind == "follow" and tgt:
+                        ok = ig.follow(tgt)
+                    elif kind == "like":
+                        code = order.get("url", "").rstrip("/").split("/")[-1]
+                        ok = ig.like(shortcode_to_media_id(code))
+                    else:
+                        ok = False
+                except Shield as e:
+                    log(f"SHIELD: Instagram memberi sinyal {e}. Berhenti total.")
+                    return
+                if ok:
+                    res = api.report(order["order_id"], order["account"])
+                    done += 1
+                    progressed = True
+                    log(f"[{done}/{target}] {kind} @{tgt} "
+                        f"+${order.get('reward')} report={res.get('settled')}")
+                lo, hi = DELAYS.get(kind, (30, 60))
+                time.sleep(random.uniform(lo, hi))
+                if done and done % REST_EVERY == 0 and done < target:
+                    log(f"Istirahat {REST_SECONDS//60} menit setelah {done} task.")
+                    time.sleep(REST_SECONDS)
+        if not progressed:
+            log("Tidak ada order yang bisa dikerjakan. Berhenti.")
+            break
+    log(f"Selesai. {done} task hari ini.")
+
+
+if __name__ == "__main__":
+    main()
+
+
