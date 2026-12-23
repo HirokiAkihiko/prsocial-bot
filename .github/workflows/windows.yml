@@ -1,0 +1,23 @@
+name: windows-exe
+on:
+  workflow_dispatch:
+  push:
+    tags: ['exe-*']
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pyinstaller
+      - name: Set license mode
+        shell: pwsh
+        run: |
+          (Get-Content bot.py) -replace "os.environ.get\('PRBOT_LICENSE'\) == '1'", "True" | Set-Content bot_licensed.py
+      - run: pyinstaller --onefile --console --name prsocial-bot bot_licensed.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prsocial-bot-exe
+          path: dist/prsocial-bot.exe
