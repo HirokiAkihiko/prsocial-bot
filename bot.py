@@ -305,6 +305,7 @@ def main():
 
     log(f"Mode: {'LIVE' if args.live else 'DRY-RUN'}")
     me = ig.check()
+    ig.sync_cookies(os.path.join(BASE, cfg.get('ig_cookie_file', 'ig_cookies.txt')))
     log(f"Instagram: {me}")
     if api:
         try:
