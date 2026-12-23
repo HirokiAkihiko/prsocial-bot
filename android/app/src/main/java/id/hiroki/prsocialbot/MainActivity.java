@@ -84,6 +84,7 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
         web.setWebViewClient(new WebViewClient());
+        web.addJavascriptInterface(new JsBridge(), "AndroidBridge");
         web.setLayoutParams(new LinearLayout.LayoutParams(-1, 900));
         root.addView(web);
 
@@ -198,23 +199,38 @@ public class MainActivity extends Activity {
         return r.body;
     }
 
+
+    private final java.util.Map<String, java.util.concurrent.CompletableFuture<String>> jsWaiters =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    public class JsBridge {
+        @android.webkit.JavascriptInterface
+        public void result(String id, String value) {
+            java.util.concurrent.CompletableFuture<String> f = jsWaiters.remove(id);
+            if (f != null) f.complete(value);
+        }
+    }
+
+    private String igFetch(String method, String path) throws Exception {
+        String id = java.util.UUID.randomUUID().toString();
+        java.util.concurrent.CompletableFuture<String> f = new java.util.concurrent.CompletableFuture<>();
+        jsWaiters.put(id, f);
+        String js = "(async()=>{try{const r=await fetch('" + path + "',{method:'" + method + "',credentials:'include',"
+                + "headers:{'X-CSRFToken':(document.cookie.match(/csrftoken=([^;]+)/)||[])[1]||'',"
+                + "'X-IG-App-ID':'936619743392459','X-Requested-With':'XMLHttpRequest'}});"
+                + "const t=await r.text();AndroidBridge.result('" + id + "',r.status+' '+t.slice(0,2000));}"
+                + "catch(e){AndroidBridge.result('" + id + "','ERR '+e);}})()";
+        runOnUiThread(() -> web.evaluateJavascript(js, null));
+        return f.get(40, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
     private void checkAccount() {
         try {
             String cookies = igCookies();
             if (!cookies.contains("sessionid")) { log("Belum login IG di aplikasi ini. Tekan Login IG dulu."); return; }
-            Resp r = http("GET", "https://www.instagram.com/api/v1/accounts/current_user/", null, cookies, userAgent(), true);
-            if (r.code == 200) {
-                String name = new JSONObject(r.body).getJSONObject("user").getString("username");
-                log("Instagram OK: @" + name);
-            } else {
-                log("current_user GAGAL HTTP " + r.code + ": " + r.body.substring(0, Math.min(120, r.body.length())));
-                String uname = usernameInput.getText().toString().trim().replace("@", "");
-                Resp r2 = http("GET", "https://www.instagram.com/api/v1/users/web_profile_info/?username=" + uname,
-                        null, cookies, userAgent(), true);
-                if (r2.code == 200) log("Instagram OK via profil: @" + uname);
-                else log("profil GAGAL HTTP " + r2.code + ": " + r2.body.substring(0, Math.min(120, r2.body.length())));
-            }
-            log("pr.social services: " + api("GET", "/services", null).substring(0, 200));
+            String r = igFetch("GET", "/api/v1/accounts/current_user/");
+            log("Instagram: " + r.substring(0, Math.min(220, r.length())));
+            log("pr.social services OK: " + api("GET", "/services", null).substring(0, 120));
         } catch (Exception e) { log("Error cek: " + e.getMessage()); }
     }
 
@@ -258,10 +274,9 @@ public class MainActivity extends Activity {
                 if (!"confirmed".equals(a.optString("state")) && !postUrl.isEmpty()) {
                     String code = postUrl.replaceAll("/+$", "");
                     code = code.substring(code.lastIndexOf('/') + 1);
-                    Resp like = http("POST", "https://www.instagram.com/api/v1/media/" + shortcodeToMediaId(code) + "/like/",
-                            "", cookies, ua, true);
-                    log("Like penanda: HTTP " + like.code + " " + like.body.substring(0, Math.min(120, like.body.length())));
-                    if (shield(like.body)) { log("SHIELD saat confirm. Berhenti."); running = false; return; }
+                    String like = igFetch("POST", "/api/v1/media/" + shortcodeToMediaId(code) + "/like/");
+                    log("Like penanda: " + like.substring(0, Math.min(160, like.length())));
+                    if (shield(like)) { log("SHIELD saat confirm. Berhenti."); running = false; return; }
                     sleepSec(20);
                     log("Confirm sesudah like: " + api("GET", "/accounts/confirm?usernames=" + username, null));
                 }
@@ -285,21 +300,20 @@ public class MainActivity extends Activity {
                 if (follow) {
                     String target = url.replaceAll("/+$", "");
                     target = target.substring(target.lastIndexOf('/') + 1);
-                    Resp prof = http("GET", "https://www.instagram.com/api/v1/users/web_profile_info/?username=" + target,
-                            null, cookies, ua, true);
-                    if (shield(prof.body)) { log("SHIELD profil. Berhenti total."); break; }
-                    String uid = new JSONObject(prof.body).getJSONObject("data").getJSONObject("user").getString("id");
-                    Resp r = http("POST", "https://www.instagram.com/api/v1/friendships/create/" + uid + "/", "", cookies, ua, true);
-                    log("Follow: HTTP " + r.code);
-                    if (shield(r.body)) { log("SHIELD follow. Berhenti total."); break; }
-                    ok = r.code == 200;
+                    String prof = igFetch("GET", "/api/v1/users/web_profile_info/?username=" + target);
+                    if (shield(prof)) { log("SHIELD profil. Berhenti total."); break; }
+                    String uid = new JSONObject(prof.substring(prof.indexOf(' ')+1)).getJSONObject("data").getJSONObject("user").getString("id");
+                    String r = igFetch("POST", "/api/v1/friendships/create/" + uid + "/");
+                    log("Follow: " + r.substring(0, Math.min(160, r.length())));
+                    if (shield(r)) { log("SHIELD follow. Berhenti total."); break; }
+                    ok = r.startsWith("200");
                 } else {
                     String code = url.replaceAll("/+$", "");
                     code = code.substring(code.lastIndexOf('/') + 1);
-                    Resp r = http("POST", "https://www.instagram.com/api/v1/media/" + shortcodeToMediaId(code) + "/like/", "", cookies, ua, true);
-                    log("Like: HTTP " + r.code);
-                    if (shield(r.body)) { log("SHIELD like. Berhenti total."); break; }
-                    ok = r.code == 200;
+                    String r = igFetch("POST", "/api/v1/media/" + shortcodeToMediaId(code) + "/like/");
+                    log("Like: " + r.substring(0, Math.min(160, r.length())));
+                    if (shield(r)) { log("SHIELD like. Berhenti total."); break; }
+                    ok = r.startsWith("200");
                 }
                 if (ok) {
                     JSONObject rep = new JSONObject().put("reports", new JSONArray().put(
