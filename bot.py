@@ -82,11 +82,19 @@ class Instagram:
                 "Origin": "https://www.instagram.com"}
 
     def check(self):
+        # pemanasan: buka homepage dulu seperti browser asli
+        try:
+            self.s.get("https://www.instagram.com/", timeout=30)
+        except requests.RequestException:
+            pass
         r = self.s.get("https://www.instagram.com/api/v1/accounts/current_user/",
                        headers=self._headers(), timeout=30)
         if r.status_code != 200:
-            return None
-        return r.json().get("user", {}).get("username")
+            return f"GAGAL HTTP {r.status_code}: {r.text[:160]}"
+        try:
+            return r.json().get("user", {}).get("username") or f"GAGAL: {r.text[:160]}"
+        except ValueError:
+            return "GAGAL: respons bukan JSON (halaman login/challenge)"
 
     def _guard(self, r):
         body = r.text[:2000]
@@ -280,7 +288,7 @@ def main():
 
     log(f"Mode: {'LIVE' if args.live else 'DRY-RUN'}")
     me = ig.check()
-    log(f"Instagram: {me or 'COOKIE MATI / kena blokir'}")
+    log(f"Instagram: {me}")
     if api:
         try:
             svcs = [s for s in api.services()
