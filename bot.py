@@ -266,9 +266,7 @@ def target_username(url):
 def run_setup():
     print("=== Setup Bot PR.SOCIAL ===")
     print("Isi satu per satu, tekan Enter tiap selesai.\n")
-    token = getpass.getpass("1. API key pr.social (prsa_..., tidak tampil di layar): ").strip()
-    if not token.startswith("prsa_"):
-        print("Peringatan: token biasanya diawali prsa_")
+    token = getpass.getpass("1. API key pr.social (Enter kalau pakai mode cookie saja): ").strip()
     username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
     ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
     print(f"User-Agent dipakai: {ua}")
