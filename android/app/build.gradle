@@ -6,10 +6,22 @@ android {
         applicationId 'id.hiroki.prsocialbot'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 3
+        versionName '1.2'
     }
-    buildTypes { release { minifyEnabled false } }
+    signingConfigs {
+        release {
+            storeFile file('release.p12')
+            storePassword System.getenv('KEYSTORE_PASS')
+            keyAlias 'prsocial'
+            keyPassword System.getenv('KEYSTORE_PASS')
+            storeType 'PKCS12'
+        }
+    }
+    buildTypes {
+        release { minifyEnabled false; signingConfig signingConfigs.release }
+        debug { signingConfig signingConfigs.release }
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 dependencies { }

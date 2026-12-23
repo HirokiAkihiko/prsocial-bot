@@ -14,16 +14,22 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
-      - name: Build debug APK
+      - name: Decode keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: echo "$KEYSTORE_B64" | base64 -d > android/app/release.p12
+      - name: Build signed APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: gradle assembleRelease --no-daemon
       - name: Rename APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk prsocial-bot.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk prsocial-bot.apk
       - uses: actions/upload-artifact@v4
         with: { name: prsocial-bot-apk, path: prsocial-bot.apk }
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: apk-v2
-          name: Bot PR.SOCIAL APK v2
+          tag_name: apk-v3
+          name: Bot PR.SOCIAL APK v3
           files: prsocial-bot.apk

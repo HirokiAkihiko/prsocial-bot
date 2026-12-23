@@ -3,3 +3,4 @@ ig_cookies.txt
 pr_cookies.txt
 history.log
 __pycache__/
+.secrets/
