@@ -544,6 +544,26 @@ def main():
                     help="batasi jumlah task (buat test, mis. 3)")
     args = ap.parse_args()
     if os.environ.get('PRBOT_LICENSE') == '1' and not check_license():
+        input("Enter untuk keluar...")
+        return
+    if not (args.setup or args.cookie_live or args.web_tasks or args.discover or args.live):
+        print()
+        print("=== Bot PR.SOCIAL ===")
+        print("1. Setup (isi username + cookie)")
+        print("2. Jalan mode cookie (3 task)")
+        print("3. Jalan mode cookie (tanpa batas)")
+        pilih = input("Pilih 1/2/3: ").strip()
+        if pilih == "1":
+            run_setup()
+            input("Setup selesai. Enter untuk keluar, lalu buka lagi dan pilih 2...")
+            return
+        if pilih in ("2", "3"):
+            cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
+            run_cookie_mode(cfg, 3 if pilih == "2" else 0)
+            input("Selesai. Enter untuk keluar...")
+            return
+        print("Pilihan tidak dikenal.")
+        input("Enter untuk keluar...")
         return
     if args.setup:
         run_setup()
