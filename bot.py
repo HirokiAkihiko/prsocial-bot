@@ -718,16 +718,32 @@ def target_username(url):
 
 
 
-def run_setup():
-    print("=== Setup Bot PR.SOCIAL ===")
-    print("Isi satu per satu, tekan Enter tiap selesai.\n")
-    token = getpass.getpass("1. API key pr.social (Enter kalau pakai mode cookie saja): ").strip()
-    username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
-    ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
-    print(f"User-Agent dipakai: {ua}")
-    print("4. Cookie Instagram: tempel sekarang.")
-    print("   Format header satu baris, atau Netscape banyak baris.")
-    print("   Selesai tempel, tekan Enter sekali lagi. Kalau macet, ketik END lalu Enter.")
+def _find_cookie_files(keywords):
+    """File .txt hasil ekspor cookie di folder EXE (BASE), terbaru dulu.
+    File tujuan bot sendiri (ig_cookies.txt/pr_cookies.txt) dilewati."""
+    found = []
+    try:
+        names = os.listdir(BASE)
+    except OSError:
+        return found
+    for name in names:
+        low = name.lower()
+        if not low.endswith(".txt"):
+            continue
+        if low in ("ig_cookies.txt", "pr_cookies.txt", "license.txt"):
+            continue
+        if any(k in low for k in keywords):
+            path = os.path.join(BASE, name)
+            if os.path.isfile(path):
+                found.append(path)
+    found.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return found
+
+
+def _paste_cookie_lines():
+    print("   Tempel sekarang. Format header satu baris, atau Netscape")
+    print("   banyak baris. Selesai tempel, tekan Enter sekali lagi.")
+    print("   Kalau macet, ketik END lalu Enter.")
     lines = []
     while True:
         line = input()
@@ -735,42 +751,128 @@ def run_setup():
         if stripped == "END":
             break
         if not stripped or stripped.startswith("#"):
-            # baris kosong di tengah paste Netscape jangan mengakhiri input;
-            # selesai hanya kalau sessionid sudah masuk
             if lines:
                 break
             continue
         lines.append(stripped)
-    # Normalisasi: header / Netscape rapi / blob menyatu paste CMD,
-    # buang duplikat (paste dobel di Termux)
-    jar = parse_cookie_text("\n".join(lines), IG_COOKIE_NAMES)
-    if "sessionid" not in jar:
-        terbaca = ", ".join(sorted(jar)) if jar else "tidak ada"
-        sys.exit("Cookie tidak mengandung sessionid. "
-                 f"Yang terbaca: {terbaca}. "
-                 "Pastikan tempelan dari tab instagram.com yang sudah "
-                 "login, lalu ulangi setup.")
-    cookie_text = "; ".join(f"{k}={v}" for k, v in jar.items())
-    print(f"Cookie IG kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
-    print("5. Cookie pr.social (mode cookie, Enter kalau skip): tempel, lalu Enter di baris kosong.")
-    pr_lines = []
+    return "\n".join(lines)
+
+
+def _ask_cookie(step, label, keywords, known_names,
+                required=None, allow_skip=False):
+    """Minta cookie lewat file (paling gampang) atau tempel manual.
+
+    Kembalikan (jar, teks_asli_file_atau_None). Teks asli file disalin
+    apa adanya ke file cookie bot; tempelan ditulis ternormalisasi.
+    """
+    print(f"{step}. Cookie {label}:")
+    print("   Cara paling gampang: ekspor cookie pakai Get cookies.txt")
+    print("   LOCALLY, taruh file .txt-nya di folder yang sama dengan")
+    print("   EXE ini, lalu di sini cukup tekan Enter.")
     while True:
-        line = input()
-        stripped = line.strip()
-        if stripped == "END":
-            break
-        if not stripped or stripped.startswith("#"):
-            if pr_lines:
-                break
+        detected = _find_cookie_files(keywords)
+        raw = None
+        from_file = False
+        if detected:
+            for i, path in enumerate(detected, 1):
+                print(f"   File ketemu [{i}]: {os.path.basename(path)}")
+            pilih = input("   Enter = pakai file [1], angka = file lain, "
+                          "ketik tempel = tempel manual"
+                          + (", skip = lewati: " if allow_skip else ": ")
+                          ).strip()
+            low = pilih.lower()
+            if allow_skip and low == "skip":
+                return {}, None
+            if low == "tempel":
+                raw = _paste_cookie_lines()
+            elif pilih == "" or pilih.isdigit():
+                idx = int(pilih) - 1 if pilih.isdigit() else 0
+                if not 0 <= idx < len(detected):
+                    print("   Nomor file tidak ada, ulangi.")
+                    continue
+                path = detected[idx]
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        raw = f.read()
+                    from_file = True
+                except OSError as e:
+                    print(f"   Gagal baca {os.path.basename(path)}: {e}")
+                    continue
+                print(f"   Membaca {os.path.basename(path)} ...")
+            elif os.path.isfile(pilih.strip('"')):
+                with open(pilih.strip('"'), encoding="utf-8",
+                          errors="replace") as f:
+                    raw = f.read()
+                from_file = True
+            else:
+                print("   Pilihan tidak dikenal, ulangi.")
+                continue
+        else:
+            print("   File cookie belum ketemu di folder EXE ini:")
+            print(f"   {BASE}")
+            pilih = input("   Enter = tempel manual, atau ketik path "
+                          "file .txt cookie-nya"
+                          + (", skip = lewati: " if allow_skip else ": ")
+                          ).strip()
+            low = pilih.lower()
+            if allow_skip and (low == "skip" or pilih == ""):
+                return {}, None
+            if pilih == "" or low == "tempel":
+                raw = _paste_cookie_lines()
+            elif os.path.isfile(pilih.strip('"')):
+                with open(pilih.strip('"'), encoding="utf-8",
+                          errors="replace") as f:
+                    raw = f.read()
+                from_file = True
+            else:
+                print(f"   File tidak ketemu: {pilih}")
+                print("   Taruh file .txt-nya di folder EXE, atau tempel.")
+                continue
+        jar = parse_cookie_text(raw, known_names)
+        if required and required not in jar:
+            terbaca = ", ".join(sorted(jar)) if jar else "tidak ada"
+            print(f"   Cookie tidak mengandung {required}. "
+                  f"Yang terbaca: {terbaca}.")
+            print("   Pastikan ekspor dari tab yang sudah login, "
+                  "lalu coba lagi.")
             continue
-        pr_lines.append(stripped)
-    pr_jar = parse_cookie_text("\n".join(pr_lines), PR_COOKIE_NAMES)
+        if not jar and not allow_skip:
+            print("   Tidak ada cookie terbaca, coba lagi.")
+            continue
+        return jar, (raw if from_file else None)
+
+
+def run_setup():
+    print("=== Setup Bot PR.SOCIAL ===")
+    print("Isi satu per satu, tekan Enter tiap selesai.")
+    print("Cookie paling gampang lewat file: ekspor pakai Get cookies.txt")
+    print("LOCALLY, taruh file .txt-nya di folder yang sama dengan EXE,")
+    print("buka EXE, pilih setup, lalu Enter saat file-nya ditawarkan.\n")
+    token = getpass.getpass("1. API key pr.social (Enter kalau pakai mode cookie saja): ").strip()
+    username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
+    ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
+    print(f"User-Agent dipakai: {ua}")
+    jar, ig_raw = _ask_cookie(4, "Instagram", ("instagram",),
+                              IG_COOKIE_NAMES, required="sessionid")
+    cookie_text = (ig_raw if ig_raw
+                   else "; ".join(f"{k}={v}" for k, v in jar.items()))
+    if not cookie_text.endswith("\n"):
+        cookie_text += "\n"
+    print(f"Cookie IG kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
+    pr_jar, pr_raw = _ask_cookie(5, "pr.social (mode cookie)",
+                                 ("pr.social", "prsocial"),
+                                 PR_COOKIE_NAMES, allow_skip=True)
     if pr_jar:
         pr_path = os.path.join(BASE, "pr_cookies.txt")
+        pr_text = (pr_raw if pr_raw
+                   else "; ".join(f"{k}={v}" for k, v in pr_jar.items()))
+        if not pr_text.endswith("\n"):
+            pr_text += "\n"
         with open(pr_path, "w", encoding="utf-8") as f:
-            f.write("; ".join(f"{k}={v}" for k, v in pr_jar.items()) + "\n")
+            f.write(pr_text)
         os.chmod(pr_path, 0o600)
-        print(f"Cookie pr.social kebaca: {len(pr_jar)} item")
+        print(f"Cookie pr.social kebaca: {len(pr_jar)} item, "
+              "tersalin ke pr_cookies.txt")
     print("6. Token bot Telegram punya kamu (opsional, Enter = tanpa notifikasi):")
     print("   Buat bot lewat @BotFather, token hanya disimpan lokal, tidak ditampilkan.")
     tg_token = getpass.getpass("   Token Telegram: ").strip()
