@@ -43,8 +43,13 @@ python bot.py --live     # eksekusi beneran
 - Tampilan panel per task (bingkai hijau PR.SOCIAL, pohon cabang)
   pakai library rich; kalau rich tidak ada, fallback ANSI manual.
   Demo tanpa eksekusi: python bot.py --demo-panel
-- Jeda default (tampil hitung mundur di layar): sebelum ambil
-  task 5-15 dtk; sesudah start, sebelum aksi IG acak 20-30 dtk;
+- Urutan task memakai skor gabungan reward + slot tersisa
+  (left), jadi task reward tinggi tetapi slotnya tinggal sedikit
+  diturunkan prioritasnya. Log menampilkan left tiap task yang
+  dicoba. Start gagal SLOTS_TAKEN langsung lanjut task berikutnya;
+  sesudah 5 kali beruntun baru jeda pendek 5-10 dtk.
+- Jeda default (tampil hitung mundur di layar): sebelum start
+  task 1-3 dtk; sesudah start, sebelum aksi IG acak 20-30 dtk;
   sesudah aksi, sebelum check/report acak 20-30 dtk; antar task
   25 dtk; istirahat panjang 5-10 menit tiap 5 task; batas keras
   15 task/jam; mode API istirahat 30 menit tiap 20 task.
