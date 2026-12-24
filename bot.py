@@ -16,6 +16,11 @@ except ImportError:
 BASE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
+STATE_PATH = os.path.join(BASE, "daily_state.json")
+# Batas harian per aksi (default konservatif, bisa diubah di config.json
+# lewat "daily_limits": {"follow": 40, "like": 60, "comment": 20}).
+# Nilai 0 = aksi itu dimatikan hari itu.
+DEFAULT_DAILY_LIMITS = {"follow": 40, "like": 60, "comment": 20}
 
 # Jeda antar task (detik, acak): lebih panjang & manusiawi.
 # Jeda MENGURANGI risiko banned/pembatasan, BUKAN jaminan aman.
@@ -39,6 +44,190 @@ def log(msg):
     print(line, flush=True)
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+# ---------- Batas harian, notifikasi Telegram, bersih cookie ----------
+def _daily_limits(cfg):
+    limits = dict(DEFAULT_DAILY_LIMITS)
+    raw = (cfg or {}).get("daily_limits") or {}
+    if isinstance(raw, dict):
+        for k in limits:
+            try:
+                if k in raw:
+                    limits[k] = max(0, int(raw[k]))
+            except (TypeError, ValueError):
+                pass
+    for k in limits:  # bentuk datar juga diterima: daily_limit_follow, dst.
+        v = (cfg or {}).get(f"daily_limit_{k}")
+        if v is not None:
+            try:
+                limits[k] = max(0, int(v))
+            except (TypeError, ValueError):
+                pass
+    return limits
+
+class DailyQuota:
+    """Hitungan aksi per tanggal, persisten di daily_state.json.
+    File state hanya berisi tanggal + angka, tidak ada cookie/token."""
+    def __init__(self, cfg):
+        self.limits = _daily_limits(cfg)
+        self.today = datetime.now().strftime("%Y-%m-%d")
+        self.counts = {k: 0 for k in self.limits}
+        try:
+            data = json.load(open(STATE_PATH, encoding="utf-8"))
+            if data.get("date") == self.today:
+                for k in self.counts:
+                    self.counts[k] = max(0, int(data.get("counts", {}).get(k, 0)))
+        except Exception:
+            pass
+        self._save()
+
+    def _save(self):
+        try:
+            with open(STATE_PATH, "w", encoding="utf-8") as f:
+                json.dump({"date": self.today, "counts": self.counts,
+                           "limits": self.limits}, f, indent=1)
+            os.chmod(STATE_PATH, 0o600)
+        except OSError:
+            pass
+
+    def _rollover(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        if today != self.today:
+            self.today = today
+            self.counts = {k: 0 for k in self.limits}
+            self._save()
+
+    def remaining(self, action):
+        self._rollover()
+        action = (action or "").lower()
+        if action not in self.limits:
+            return 0
+        return max(0, self.limits[action] - self.counts.get(action, 0))
+
+    def can(self, action):
+        return self.remaining(action) > 0
+
+    def record(self, action):
+        self._rollover()
+        action = (action or "").lower()
+        if action in self.counts:
+            self.counts[action] += 1
+            self._save()
+
+    def summary(self):
+        self._rollover()
+        return " | ".join(
+            f"{k} {self.counts[k]}/{self.limits[k]} (sisa {self.remaining(k)})"
+            for k in ("follow", "like", "comment"))
+
+class TelegramNotifier:
+    """Notifikasi ke bot Telegram PUNYA PENGGUNA sendiri (opsional).
+    Token/chat ID dari config lokal; token tidak pernah di-log/ditampilkan.
+    Kosong salah satu = mati. Gagal kirim tidak menghentikan bot."""
+    def __init__(self, cfg):
+        cfg = cfg or {}
+        self.token = str(cfg.get("telegram_bot_token") or "").strip()
+        self.chat_id = str(cfg.get("telegram_chat_id") or "").strip()
+
+    @property
+    def enabled(self):
+        return bool(self.token and self.chat_id)
+
+    def send(self, text):
+        if not self.enabled:
+            return False
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{self.token}/sendMessage",
+                json={"chat_id": self.chat_id, "text": text}, timeout=15)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+# State run berjalan (diisi begin_run, ditutup finish_run di main).
+_QUOTA = None
+_NOTIFIER = None
+_RUN_CFG = {}
+_RUN_STATS = None
+
+def begin_run(cfg):
+    global _QUOTA, _NOTIFIER, _RUN_CFG, _RUN_STATS
+    _RUN_CFG = cfg or {}
+    _QUOTA = DailyQuota(_RUN_CFG)
+    _NOTIFIER = TelegramNotifier(_RUN_CFG)
+    _RUN_STATS = {"done": 0, "reward": 0.0, "reward_known": False,
+                  "stopped": None}
+    log(f"Kuota hari ini: {_QUOTA.summary()}")
+    if _NOTIFIER.enabled:
+        log("Notifikasi Telegram: aktif (bot punya pengguna).")
+    return _QUOTA
+
+def notify(text):
+    if _NOTIFIER is not None:
+        _NOTIFIER.send(text)
+
+def note_done(reward=None):
+    if _RUN_STATS is None:
+        return
+    _RUN_STATS["done"] += 1
+    try:
+        if reward is not None:
+            _RUN_STATS["reward"] += float(reward)
+            _RUN_STATS["reward_known"] = True
+    except (TypeError, ValueError):
+        pass
+
+def _scrub_config_cookies():
+    """Pastikan config.json tidak menyimpan cookie. Cookie hanya boleh
+    ada di file cookie terpisah (ig_cookies.txt / pr_cookies.txt)."""
+    try:
+        cfg = json.load(open(CFG_PATH, encoding="utf-8"))
+    except Exception:
+        return
+    bad = [k for k in cfg if "cookie" in k.lower()
+           and k not in ("ig_cookie_file", "delete_cookie_files_after_stop")]
+    if bad:
+        for k in bad:
+            cfg.pop(k, None)
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        os.chmod(CFG_PATH, 0o600)
+        log("Cookie yang terselip di config.json sudah dibersihkan.")
+
+def cleanup_after_run():
+    """Sesudah berhenti: config bersih dari cookie. File cookie hanya
+    dihapus bila pengguna menyalakan delete_cookie_files_after_stop
+    (default mati, supaya run berikutnya tidak perlu setup ulang)."""
+    _scrub_config_cookies()
+    if _RUN_CFG.get("delete_cookie_files_after_stop"):
+        names = {_RUN_CFG.get("ig_cookie_file", "ig_cookies.txt"),
+                 "pr_cookies.txt"}
+        for name in names:
+            path = os.path.join(BASE, os.path.basename(str(name)))
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                    log(f"File cookie dihapus sesudah berhenti: {os.path.basename(path)}")
+            except OSError:
+                pass
+
+def finish_run():
+    """Ringkasan akhir + notifikasi + bersih cookie. Sekali saja."""
+    global _RUN_STATS
+    if _RUN_STATS is None:
+        return
+    stats, _RUN_STATS = _RUN_STATS, None
+    reward = (f"${stats['reward']:.4f}" if stats["reward_known"]
+              else "tidak diketahui")
+    quota = _QUOTA.summary() if _QUOTA else "-"
+    log(f"Ringkasan: {stats['done']} task, reward {reward}. Kuota: {quota}")
+    msg = (f"Bot PR.SOCIAL selesai. Task dikerjakan: {stats['done']}. "
+           f"Reward: {reward}. Kuota hari ini: {quota}.")
+    if stats.get("stopped"):
+        msg = f"Bot PR.SOCIAL BERHENTI: {stats['stopped']}\n" + msg
+    notify(msg)
+    cleanup_after_run()
 
 
 # ---------- Tampilan panel (rich bila ada, fallback ANSI manual) ----------
@@ -100,13 +289,15 @@ def wait_hourly_limit():
 def mark_task_done(done_count):
     _task_times.append(time.time())
     if done_count and done_count % LONG_REST_EVERY == 0:
-        countdown(random.randint(*LONG_REST),
-                  f"Istirahat panjang sesudah {done_count} task")
+        rest = random.randint(*LONG_REST)
+        notify(f"Bot PR.SOCIAL istirahat panjang {rest // 60} menit "
+               f"sesudah {done_count} task.")
+        countdown(rest, f"Istirahat panjang sesudah {done_count} task")
 
 def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
                     account="-", wait="-", action_label="Auto Instagram",
                     ok=None, detail_label="Following", detail_value="-",
-                    user_id=None):
+                    user_id=None, quota=None):
     """Panel per task ala screenshot: bingkai hijau, pohon cabang."""
     hasil = ("\u2714 BERHASIL" if ok else "\u2718 GAGAL") if ok is not None else "-"
     rows = [
@@ -126,6 +317,10 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
     ]
     if user_id:
         rows.append(("kv2", "User ID", str(user_id)))
+    if quota is None and _QUOTA is not None:
+        quota = _QUOTA.summary()
+    if quota:
+        rows.append(("kv2", "Kuota", quota))
     if _console is not None:
         t = _RichText()
         for kind, *v in rows:
@@ -482,9 +677,18 @@ def run_setup():
             f.write("; ".join(f"{k}={v}" for k, v in pr_jar.items()) + "\n")
         os.chmod(pr_path, 0o600)
         print(f"Cookie pr.social kebaca: {len(pr_jar)} item")
+    print("6. Token bot Telegram punya kamu (opsional, Enter = tanpa notifikasi):")
+    print("   Buat bot lewat @BotFather, token hanya disimpan lokal, tidak ditampilkan.")
+    tg_token = getpass.getpass("   Token Telegram: ").strip()
+    tg_chat = ""
+    if tg_token:
+        tg_chat = input("7. Chat ID Telegram kamu (angka, dari @userinfobot): ").strip()
     cfg = {"api_token": token, "ig_username": username, "user_agent": ua,
            "ig_cookie_file": "ig_cookies.txt",
-           "daily_target_min": 50, "daily_target_max": 80}
+           "daily_target_min": 50, "daily_target_max": 80,
+           "daily_limits": dict(DEFAULT_DAILY_LIMITS),
+           "telegram_bot_token": tg_token, "telegram_chat_id": tg_chat,
+           "delete_cookie_files_after_stop": False}
     with open(CFG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     os.chmod(CFG_PATH, 0o600)
@@ -493,6 +697,10 @@ def run_setup():
         f.write(cookie_text + "\n")
     os.chmod(cookie_path, 0o600)
     print("\nBeres. config.json dan ig_cookies.txt tersimpan terkunci.")
+    print(f"Batas harian: follow {DEFAULT_DAILY_LIMITS['follow']}, "
+          f"like {DEFAULT_DAILY_LIMITS['like']}, "
+          f"comment {DEFAULT_DAILY_LIMITS['comment']} (ubah di config.json).")
+    print("Notifikasi Telegram:", "aktif" if tg_token and tg_chat else "mati")
     print("Lanjut dry-run: python bot.py")
 
 
@@ -554,6 +762,7 @@ def run_cookie_mode(cfg, max_tasks):
     ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
     username = cfg.get("ig_username")
     show_warning()
+    quota = begin_run(cfg)
     done, seen = 0, set()
     while done < max_tasks:
         wait_hourly_limit()
@@ -568,9 +777,14 @@ def run_cookie_mode(cfg, max_tasks):
         rows = [x for x in page.get("list", {}).get("rows", [])
                 if x.get("platform") == "instagram" and x.get("id") not in seen
                 and x.get("action") in ("follow", "like", "comment")]
+        capped = [x for x in rows if not quota.can(x.get("action"))]
+        rows = [x for x in rows if quota.can(x.get("action"))]
         rows.sort(key=lambda x: -x.get("reward", 0))
         if not rows:
-            log("Tidak ada task Instagram di halaman ini.")
+            if capped:
+                log(f"Semua task tersisa mentok batas harian. Kuota: {quota.summary()}")
+            else:
+                log("Tidak ada task Instagram di halaman ini.")
             return
         task = rows[0]
         seen.add(task["id"])
@@ -607,10 +821,16 @@ def run_cookie_mode(cfg, max_tasks):
                     ok = ig.like(mid)
         except Shield as e:
             log(f"SHIELD IG: {e}. Berhenti total, task dibatalkan.")
+            if _RUN_STATS is not None:
+                _RUN_STATS["stopped"] = f"shield Instagram: {e}"
+            notify(f"Bot PR.SOCIAL berhenti: shield Instagram ({e}). "
+                   "Jangan jalan lagi sebelum cooldown/ganti IP.")
             pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
             return
         log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'}")
         act = task["action"]
+        if ok:
+            quota.record(act)
         show_task_panel(
             tugas=f"Instagram {act.capitalize()}",
             reward=task.get("reward"), link=target,
@@ -632,6 +852,7 @@ def run_cookie_mode(cfg, max_tasks):
         check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check", json={}, timeout=30)
         log(f"Check HTTP {check.status_code}: {check.text[:400]}")
         done += 1
+        note_done(task.get("reward"))
         mark_task_done(done)
         if done < max_tasks:
             countdown(random.randint(*DELAYS.get(act, (60, 120))),
@@ -694,7 +915,7 @@ def check_license():
     return False
 
 
-def main():
+def _main_inner():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cookie-live", action="store_true",
                     help="mode cookie web pr.social")
@@ -814,11 +1035,13 @@ def main():
                     log(f"Hasil like penanda: {ig.like(mid)}")
                 except Shield as e:
                     log(f"SHIELD saat confirm: {e}")
+                    notify(f"Bot PR.SOCIAL berhenti saat confirm: shield ({e}).")
                     return
                 time.sleep(20)
                 log(f"Status confirm sesudah like: {api.confirm_state(username)}")
 
     show_warning()
+    quota = begin_run(cfg)
     target = args.max_tasks or random.randint(cfg.get("daily_target_min", 50),
                             cfg.get("daily_target_max", 80))
     done = 0
@@ -829,6 +1052,10 @@ def main():
         for svc in svcs:
             if done >= target:
                 break
+            if not quota.can(svc["action"]):
+                log(f"Batas harian {svc['action']} mentok, dilewati. "
+                    f"Kuota: {quota.summary()}")
+                continue
             try:
                 got = api.get_orders(svc["service_id"], count=1)
             except RuntimeError as e:
@@ -850,11 +1077,17 @@ def main():
                         ok = False
                 except Shield as e:
                     log(f"SHIELD: Instagram memberi sinyal {e}. Berhenti total.")
+                    if _RUN_STATS is not None:
+                        _RUN_STATS["stopped"] = f"shield Instagram: {e}"
+                    notify(f"Bot PR.SOCIAL berhenti: shield Instagram ({e}). "
+                           "Jangan jalan lagi sebelum cooldown/ganti IP.")
                     return
                 if ok:
                     countdown(random.randint(*CHECK_DELAY),
                               "Tunggu sebelum report")
                     res = api.report(order["order_id"], order["account"])
+                    quota.record(kind)
+                    note_done(order.get("reward"))
                     done += 1
                     progressed = True
                     log(f"[{done}/{target}] {kind} @{tgt} "
@@ -884,12 +1117,21 @@ def main():
                     countdown(random.randint(*DELAYS.get(kind, (60, 120))),
                               "Jeda antar task")
                 if done and done % REST_EVERY == 0 and done < target:
+                    notify(f"Bot PR.SOCIAL istirahat {REST_SECONDS // 60} menit "
+                           f"sesudah {done} task.")
                     countdown(REST_SECONDS,
                               f"Istirahat sesudah {done} task")
         if not progressed:
             log("Tidak ada order yang bisa dikerjakan. Berhenti.")
             break
     log(f"Selesai. {done} task hari ini.")
+
+
+def main():
+    try:
+        _main_inner()
+    finally:
+        finish_run()
 
 
 if __name__ == "__main__":
