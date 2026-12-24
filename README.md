@@ -103,6 +103,13 @@ python bot.py --live     # eksekusi beneran
   terakhir" menampilkan 50 baris terakhir; menu 6 "Ekspor log"
   membuat satu file prsocial-log-*.txt siap dikirim ke penjual
   untuk dibedah.
+- Kirim log ke server penjual (exe-v12): tiap run selesai dan
+  saat shield/429, log diagnostik terkirim otomatis ke
+  log.hirokiakihiko.web.id supaya penjual bisa memperbaiki
+  masalah tanpa minta screenshot. Isinya versi bot, device ID,
+  username IG, ringkasan task, dan baris log tersensor. Cookie,
+  token Telegram, dan API key TIDAK PERNAH ikut. Matikan di
+  menu 7 atau "send_logs": false di config.json.
 - Jangan pakai akun IG utama. Jangan buka IG manual dari akun yang
   sama selama bot jalan.
 
