@@ -21,7 +21,7 @@ pr.social dan instagram.com.
 
 pkg update && pkg upgrade -y
 pkg install python git -y
-pip install requests
+pip install requests rich
 python bot.py            # dry-run: cek cookie + daftar service
 python bot.py --live     # eksekusi beneran
 
@@ -32,11 +32,24 @@ python bot.py --live     # eksekusi beneran
 - Task comment tidak diberikan ke software oleh pr.social, jadi bot
   hanya follow/like.
 - Bayaran IG dibekukan 24-48 jam sebelum cair ke saldo.
-- Jeda acak: follow 55-85 dtk, like 25-42 dtk. Istirahat 30 menit
-  tiap 20 task. Target harian acak 50-80 task lalu berhenti.
+- Tampilan panel per task (bingkai hijau PR.SOCIAL, pohon cabang)
+  pakai library rich; kalau rich tidak ada, fallback ANSI manual.
+  Demo tanpa eksekusi: python bot.py --demo-panel
+- Jeda aman anti banned (acak, tampil hitung mundur di layar):
+  sebelum ambil task 5-15 dtk; sesudah start, sebelum aksi IG
+  8-25 dtk; sesudah aksi, sebelum check/report 30-60 dtk;
+  antar task follow 90-180 dtk, like 60-120 dtk, comment
+  120-240 dtk; istirahat panjang 5-10 menit tiap 5 task;
+  batas keras 15 task/jam; mode API istirahat 30 menit tiap
+  20 task. Target harian acak 50-80 task lalu berhenti.
+- PERINGATAN: jeda ini MENGURANGI risiko banned/pembatasan,
+  BUKAN jaminan aman. Akun pemilik bot ini sendiri kena
+  pembatasan pr.social 23 Des 2026 walau sudah pakai jeda.
+  Pakai akun cadangan, jangan akun utama, berhenti kalau ada
+  sinyal spam/checkpoint/429.
 - Shield: bot berhenti total kalau IG memberi feedback_required,
-  checkpoint, atau action blocked. Tunggu 1-2 jam, ganti IP
-  (mode pesawat 10 detik) sebelum jalan lagi.
+  checkpoint, action blocked, spam, atau HTTP 429. Tunggu 1-2 jam,
+  ganti IP (mode pesawat 10 detik) sebelum jalan lagi.
 - Jangan pakai akun IG utama. Jangan buka IG manual dari akun yang
   sama selama bot jalan.
 
