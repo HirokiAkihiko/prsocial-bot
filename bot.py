@@ -23,7 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v16"
+BOT_VERSION = "exe-v17"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -755,10 +755,65 @@ def redact(text):
         out = pat.sub(repl, out)
     return out
 
+def clean_one_line(text, limit=160):
+    """Satu baris ringkas buat panel/log: buang tag HTML, ratakan
+    spasi/baris baru, potong. Badan HTML mentah tidak boleh masuk
+    panel atau log (kasus client v16: halaman 404 Instagram
+    memenuhi panel sampai berantakan)."""
+    out = re.sub(r"<[^>]+>", " ", "" if text is None else str(text))
+    out = re.sub(r"\s+", " ", out).strip()
+    out = redact(out)
+    if len(out) > limit:
+        out = out[:max(0, limit - 3)].rstrip() + "..."
+    return out
+
+def summarize_response(status, text, headers=None):
+    """Ringkasan satu baris badan respons HTTP buat log/panel.
+    HTML diringkas jadi keterangan, JSON diambil pesan errornya,
+    teks lain diratakan dan dipotong. Tidak pernah HTML mentah."""
+    body = text or ""
+    ctype = ""
+    try:
+        ctype = (headers.get("Content-Type") or "") if headers else ""
+    except Exception:
+        ctype = ""
+    head = body[:512].lstrip().lower()
+    if "text/html" in ctype or head.startswith(("<!doctype", "<html")):
+        if status == 404:
+            # IG menyajikan 404 berkelas not-logged-in juga untuk
+            # profil yang tidak ada; sebut apa adanya: tidak
+            # ditemukan. Cookie mati dibuktikan cek akun sendiri.
+            hint = "halaman tidak ditemukan"
+        elif "not-logged-in" in body[:4000]:
+            hint = "halaman belum login"
+        elif status in (401, 403):
+            hint = "halaman ditolak/login"
+        else:
+            hint = "halaman HTML"
+        return f"HTTP {status} {hint}"
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        for key in ("message", "error_message", "error", "status",
+                    "code", "detail"):
+            val = data.get(key)
+            if isinstance(val, dict):
+                val = val.get("code") or val.get("message")
+            if val not in (None, "", "ok", "fail"):
+                return clean_one_line(f"HTTP {status} {val}", 160)
+        keys = ",".join(sorted(str(k) for k in data)[:6])
+        return clean_one_line(f"HTTP {status} JSON ({keys})", 160)
+    return clean_one_line(f"HTTP {status} {body}", 160) or f"HTTP {status}"
+
 _RUN_LINES = []  # baris log run berjalan, buat kirim ke server
 
 def log(msg, kind=None):
-    msg = redact(msg)
+    # Selalu satu baris ringkas: HTML mentah / teks multi-baris dari
+    # respons server tidak boleh memenuhi layar, history.log, ekspor,
+    # atau log yang terkirim ke server penjual.
+    msg = clean_one_line(msg, 600)
     stamp = f"[{datetime.now():%Y-%m-%d %H:%M:%S}]"
     line = f"{stamp} {msg}"
     print(_ansi("dim", stamp) + " " + _ansi(kind or _log_kind(msg), msg),
@@ -1149,29 +1204,33 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
                     account="-", wait="-", action_label="Auto Instagram",
                     ok=None, detail_label="Following", detail_value="-",
                     user_id=None, quota=None):
-    """Panel per task ala screenshot: bingkai hijau, pohon cabang."""
+    """Panel per task ala screenshot: bingkai hijau, pohon cabang.
+    Semua nilai dibersihkan jadi satu baris pendek supaya panel tetap
+    rapi walau statusnya panjang atau berisi HTML mentah."""
     hasil = ("\u2714 BERHASIL" if ok else "\u2718 GAGAL") if ok is not None else "-"
     rows = [
         ("head", "\u2714 TASK BERHASIL DIAMBIL"),
-        ("kv", "Tugas", tugas),
-        ("kv", "Reward", str(reward)),
-        ("kv", "Link", link or "-"),
-        ("kv", "Username", ("@" + username.lstrip("@")) if username else "-"),
+        ("kv", "Tugas", clean_one_line(tugas, 48)),
+        ("kv", "Reward", clean_one_line(reward, 24)),
+        ("kv", "Link", clean_one_line(link, 72) or "-"),
+        ("kv", "Username",
+         clean_one_line(("@" + username.lstrip("@")) if username else "-", 40)),
         ("sub", "API Check"),
-        ("kv2", "Status", str(status)),
-        ("kv2", "Eligible", str(eligible)),
-        ("kv2", "Account", str(account)),
-        ("kv2", "Wait", str(wait)),
-        ("sub2", "\U0001f916 " + action_label),
+        ("kv2", "Status", clean_one_line(status, 64)),
+        ("kv2", "Eligible", clean_one_line(eligible, 24)),
+        ("kv2", "Account", clean_one_line(account, 40)),
+        ("kv2", "Wait", clean_one_line(wait, 24)),
+        ("sub2", "\U0001f916 " + clean_one_line(action_label, 48)),
         ("result", hasil),
-        ("kv2", detail_label, str(detail_value)),
+        ("kv2", clean_one_line(detail_label, 24),
+         clean_one_line(detail_value, 24)),
     ]
     if user_id:
-        rows.append(("kv2", "User ID", str(user_id)))
+        rows.append(("kv2", "User ID", clean_one_line(user_id, 24)))
     if quota is None and _QUOTA is not None:
         quota = _QUOTA.summary()
     if quota:
-        rows.append(("kv2", "Kuota", quota))
+        rows.append(("kv2", "Kuota", clean_one_line(quota, 88)))
     if _console is not None:
       try:
           t = _RichText()
@@ -2145,12 +2204,38 @@ def fingerprint_menu():
 class Shield(Exception):
     """Instagram memberi sinyal berhenti keras:
     feedback_required/checkpoint/challenge/action blocked/spam.
-    Ini berhenti total, bukan cooldown."""
+    Ini berhenti total, bukan cooldown. Profil target 404 BUKAN
+    shield (lihat TargetNotFound)."""
     def __init__(self, msg, stage=None, status=None, body=""):
-        super().__init__(msg)
+        super().__init__(clean_one_line(msg, 160))
         self.stage = stage
         self.status = status
-        self.body = (body or "")[:300]
+        # body selalu ringkasan satu baris, tidak pernah HTML mentah.
+        self.body = clean_one_line(body, 200)
+
+class SessionDead(Exception):
+    """Cookie IG mati / belum login, terbukti dari cek akun sendiri
+    (current_user), bukan dari satu target. Berhenti total dengan
+    alasan jelas; user harus export cookie baru."""
+    def __init__(self, msg, stage=None, status=None, body=""):
+        super().__init__(clean_one_line(msg, 200))
+        self.stage = stage
+        self.status = status
+        self.body = clean_one_line(body, 200)
+
+class IgTaskFailed(Exception):
+    """Kegagalan biasa satu task (target hilang, media dihapus,
+    respons tidak dikenal): catat gagal, cancel, lanjut task
+    berikutnya. Bukan shield, bukan berhenti total."""
+    def __init__(self, msg, stage=None, status=None, body=""):
+        super().__init__(clean_one_line(msg, 200))
+        self.stage = stage
+        self.status = status
+        self.body = clean_one_line(body, 200)
+
+class TargetNotFound(IgTaskFailed):
+    """Profil/media target tidak ditemukan (404) padahal sesi akun
+    sendiri masih hidup. Task gagal biasa, lanjut berikutnya."""
 
 class RateLimited(Shield):
     """HTTP 429: hormati Retry-After, cooldown panjang. Sekali =
@@ -2259,7 +2344,8 @@ class Instagram:
         if csrf:
             self.csrf = csrf
         self.last_status = r.status_code
-        self.last_body = redact((r.text or "")[:300].replace("\n", " "))
+        self.last_body = summarize_response(r.status_code, r.text,
+                                            r.headers)
 
     def _request(self, method, url, stage, referer=None, **kw):
         self.last_stage = stage
@@ -2271,19 +2357,76 @@ class Instagram:
         return self._guard(r, stage)
 
     def _guard(self, r, stage=None):
+        """Shield hanya sinyal keras Instagram yang sebenarnya:
+        feedback/checkpoint/challenge/action blocked/spam dari badan
+        JSON, atau redirect ke halaman challenge/checkpoint.
+        Kata-kata itu di dalam HTML biasa tidak dihitung (halaman
+        404 not-logged-in client v16 sempat memicu shield palsu),
+        dan 404 target ditangani pemanggil sebagai gagal biasa."""
+        summary = summarize_response(r.status_code, r.text, r.headers)
         if r.status_code == 429:
             self.consecutive_429 += 1
             raise RateLimited(parse_retry_after(r), stage=stage,
-                              body=r.text[:300])
-        body = r.text[:2000]
-        for sig in ("feedback_required", "checkpoint_required",
-                    "action blocked", "challenge_required", "spam"):
-            if sig in body:
-                raise Shield(sig, stage=stage, status=r.status_code,
-                             body=r.text[:300])
+                              body=summary)
+        url = str(getattr(r, "url", "") or "")
+        if "/challenge/" in url or "/checkpoint/" in url:
+            raise Shield("challenge/checkpoint Instagram",
+                         stage=stage, status=r.status_code, body=summary)
+        body = (r.text or "")[:4000]
+        head = body.lstrip()[:64].lower()
+        if not head.startswith(("<!doctype", "<html")):
+            m = re.search(
+                r'"(feedback_required|checkpoint_required|'
+                r'challenge_required|spam)"\s*:\s*true', body)
+            if m:
+                raise Shield(m.group(1), stage=stage,
+                             status=r.status_code, body=summary)
+            if re.search(r"action[ _]blocked", body, re.I):
+                raise Shield("action blocked", stage=stage,
+                             status=r.status_code, body=summary)
         if r.status_code == 200:
             self.consecutive_429 = 0
         return r
+
+    def _session_alive(self):
+        """Buktikan cookie masih hidup lewat akun sendiri
+        (current_user). True = sesi hidup, False = cookie mati.
+        Hasil hidup di-cache 5 menit supaya target 404 beruntun
+        tidak membakar request cek berulang. 429/shield dari cek
+        ini diteruskan apa adanya."""
+        now = time.time()
+        if now - getattr(self, "_alive_checked_at", 0) < 300:
+            return True
+        r = self.s.request(
+            "GET",
+            "https://www.instagram.com/api/v1/accounts/current_user/",
+            headers=self._headers(referer="https://www.instagram.com/"),
+            timeout=30)
+        self._sync_from_response(r)
+        self._guard(r, "cek-sesi")
+        alive = False
+        if r.status_code == 200:
+            try:
+                user = r.json().get("user") or {}
+                alive = bool(user.get("username") or user.get("pk")
+                             or user.get("id"))
+            except ValueError:
+                alive = False
+        if alive:
+            self._alive_checked_at = now
+        return alive
+
+    def _raise_for_dead_session_or(self, exc):
+        """404/not-logged-in pada target belum tentu cookie mati:
+        Instagram menyajikan halaman not-logged-in juga untuk
+        profil yang tidak ada. Cek akun sendiri dulu; sesi hidup
+        = kegagalan task biasa (exc), sesi mati = SessionDead."""
+        if self._session_alive():
+            raise exc
+        raise SessionDead(
+            "cookie IG mati/belum login (cek akun sendiri gagal), "
+            "export cookie baru lalu setup ulang",
+            stage=exc.stage, status=exc.status, body=exc.body)
 
     def sync_cookies(self, path):
         jar = _cookie_items(self.s)
@@ -2307,7 +2450,13 @@ class Instagram:
                     return name
             except ValueError:
                 pass
-        first = f"current_user HTTP {r.status_code}: {r.text[:120]}"
+        first = ("current_user "
+                 + summarize_response(r.status_code, r.text, r.headers))
+        if r.status_code in (401, 403) or "not-logged-in" in (r.text or ""):
+            # Cek akun sendiri gagal login = cookie mati, bukan
+            # target hilang. Alasan jelas, tanpa HTML mentah.
+            return ("GAGAL cookie IG mati/belum login "
+                    f"({first}), export cookie baru")
         if username:
             r2 = self._request(
                 "GET",
@@ -2320,7 +2469,9 @@ class Instagram:
                     return f"{u['username']} (via profil, {first})"
                 except (ValueError, KeyError, TypeError):
                     pass
-            return f"GAGAL {first} | profil HTTP {r2.status_code}: {r2.text[:120]}"
+            return (f"GAGAL {first} | profil "
+                    + summarize_response(r2.status_code, r2.text,
+                                         r2.headers))
         return f"GAGAL {first}"
 
     def user_id_of(self, username):
@@ -2334,11 +2485,51 @@ class Instagram:
         try:
             uid = r.json()["data"]["user"]["id"]
         except (ValueError, KeyError, TypeError):
-            raise Shield(f"profil HTTP {r.status_code}: {r.text[:120]}",
-                         stage="buka-profil", status=r.status_code,
-                         body=r.text[:300])
+            uid = None
+        if not uid:
+            # Profil 404/tidak ditemukan BUKAN shield: task gagal
+            # biasa, cancel, lanjut berikutnya. Kecuali cek akun
+            # sendiri membuktikan cookie mati (SessionDead).
+            summary = summarize_response(r.status_code, r.text,
+                                         r.headers)
+            if r.status_code == 404:
+                exc = TargetNotFound(
+                    f"profil @{username} tidak ditemukan ({summary})",
+                    stage="buka-profil", status=r.status_code,
+                    body=summary)
+            elif r.status_code in (401, 403) or \
+                    "not-logged-in" in (r.text or ""):
+                exc = IgTaskFailed(
+                    f"profil @{username} ditolak ({summary})",
+                    stage="buka-profil", status=r.status_code,
+                    body=summary)
+            else:
+                raise IgTaskFailed(
+                    f"profil @{username} gagal dibaca ({summary})",
+                    stage="buka-profil", status=r.status_code,
+                    body=summary)
+            self._raise_for_dead_session_or(exc)
         self._uid_cache[username] = uid
         return uid
+
+    def _action_result(self, r, stage, what):
+        """Hasil aksi POST: 200 = True. Target/media 404 = gagal
+        biasa lanjut berikutnya; 401/not-logged-in dibuktikan dulu
+        lewat cek akun sendiri sebelum dinyatakan cookie mati.
+        Kegagalan lain tetap False seperti sebelumnya."""
+        if r.status_code == 200:
+            return True
+        summary = summarize_response(r.status_code, r.text, r.headers)
+        if r.status_code == 404:
+            self._raise_for_dead_session_or(TargetNotFound(
+                f"{what} tidak ditemukan ({summary})",
+                stage=stage, status=r.status_code, body=summary))
+        if r.status_code in (401, 403) or \
+                "not-logged-in" in (r.text or ""):
+            self._raise_for_dead_session_or(IgTaskFailed(
+                f"{what} ditolak ({summary})",
+                stage=stage, status=r.status_code, body=summary))
+        return False
 
     def follow(self, username):
         # Urutan manusiawi: buka profil dulu, jeda acak seperti
@@ -2356,7 +2547,7 @@ class Instagram:
             data={"container_module": "profile",
                   "nav_chain": "PolarisProfileRoot:profilePage:1:via_cold_start",
                   "user_id": str(uid)})
-        return r.status_code == 200
+        return self._action_result(r, "follow", f"profil @{username}")
 
     def like(self, media_id, code=None):
         referer = (f"https://www.instagram.com/p/{code}/" if code
@@ -2366,7 +2557,7 @@ class Instagram:
             "POST",
             f"https://www.instagram.com/api/v1/media/{media_id}/like/",
             stage="like", referer=referer, data={})
-        return r.status_code == 200
+        return self._action_result(r, "like", "media target")
 
     def comment(self, media_id, text, code=None):
         referer = (f"https://www.instagram.com/p/{code}/" if code
@@ -2377,7 +2568,7 @@ class Instagram:
             f"https://www.instagram.com/api/v1/media/{media_id}/comment/",
             stage="comment", referer=referer,
             data={"comment_text": text})
-        return r.status_code == 200
+        return self._action_result(r, "comment", "media target")
 
 
 class PrSocial:
@@ -2440,8 +2631,8 @@ class PrSocialAPI:
             data = r.json()
         except ValueError:
             raise RuntimeError(
-                f"{path}: HTTP {r.status_code} respons bukan JSON: "
-                f"{r.text[:200]}")
+                f"{path}: respons bukan JSON: "
+                + summarize_response(r.status_code, r.text, r.headers))
         if isinstance(data, dict) and data.get("error"):
             err = data["error"]
             if isinstance(err, dict):
@@ -2449,8 +2640,9 @@ class PrSocialAPI:
             raise RuntimeError(
                 f"{path}: {err} retry_after={data.get('retry_after')}")
         if r.status_code >= 400:
-            raise RuntimeError(f"{path}: HTTP {r.status_code} "
-                               f"{str(data)[:200]}")
+            raise RuntimeError(
+                f"{path}: "
+                + summarize_response(r.status_code, r.text, r.headers))
         return data if isinstance(data, dict) else {"data": data}
 
     def services(self):
@@ -2786,7 +2978,7 @@ def web_tasks_dump(pr_cookies, ua, fingerprint=None):
     r = s.get("https://pr.social/tasks", timeout=30)
     m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
     if not m:
-        print("cab-data tidak ketemu, status", r.status_code, r.text[:200])
+        print("cab-data tidak ketemu,", summarize_response(r.status_code, r.text, r.headers))
         return
     data = json.loads(m.group(1))
     def walk(obj, path="page", depth=0):
@@ -2987,7 +3179,7 @@ def run_cookie_mode(cfg, max_tasks):
             log(f"Start task {task['id']} GAGAL: {type(e).__name__}: {e}")
             countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
             continue
-        log(f"Start HTTP {start.status_code}: {start.text[:400]}")
+        log("Start " + summarize_response(start.status_code, start.text, start.headers))
         try:
             detail = start.json()
             if not isinstance(detail, dict):
@@ -3056,7 +3248,7 @@ def run_cookie_mode(cfg, max_tasks):
         except RateLimited as e:
             stat_bump("rate_limited"); stat_bump("failed")
             log(f"RATE-LIMIT IG 429 tahap={e.stage} "
-                f"retry-after={e.retry_after} respons={e.body[:200]}")
+                f"retry-after={e.retry_after} respons={e.body}")
             show_task_panel(
                 tugas=f"Instagram {act.capitalize()}",
                 reward=task.get("reward"), link=target,
@@ -3088,10 +3280,50 @@ def run_cookie_mode(cfg, max_tasks):
                    "lalu lanjut hati-hati.")
             countdown(cool, "Cooldown 429, hormati Retry-After")
             continue
+        except SessionDead as e:
+            stat_bump("failed")
+            log(f"COOKIE IG MATI: {e} tahap={e.stage} HTTP {e.status}. "
+                "Eksekusi IG: GAGAL (cookie mati). Berhenti total, "
+                "task dibatalkan. Export cookie baru lalu setup ulang.")
+            if _RUN_STATS is not None:
+                _RUN_STATS["stopped"] = "cookie IG mati/belum login"
+            notify("Bot PR.SOCIAL berhenti: cookie IG mati/belum "
+                   "login. Export cookie baru lalu setup ulang.")
+            show_task_panel(
+                tugas=f"Instagram {act.capitalize()}",
+                reward=task.get("reward"), link=target,
+                username=target_name,
+                status="cookie IG mati, setup ulang", eligible=False,
+                account=username or "-", wait="-",
+                action_label=f"Auto {act.capitalize()} Instagram",
+                ok=False,
+                detail_label="Following" if act == "follow" else ("Liked" if act == "like" else "Commented"),
+                detail_value=False)
+            _cancel_task(pr, task["id"])
+            return
+        except IgTaskFailed as e:
+            # Target 404 / gagal biasa: bukan shield. Catat gagal,
+            # cancel, lanjut task berikutnya tanpa berhenti total.
+            stat_bump("failed")
+            log(f"Eksekusi IG: GAGAL task={task['id']} aksi={act} "
+                f"{e} tahap={e.stage} HTTP {e.status}. "
+                "Task dibatalkan, lanjut task berikutnya.")
+            show_task_panel(
+                tugas=f"Instagram {act.capitalize()}",
+                reward=task.get("reward"), link=target,
+                username=target_name,
+                status=str(e), eligible=False,
+                account=username or "-", wait="-",
+                action_label=f"Auto {act.capitalize()} Instagram",
+                ok=False,
+                detail_label="Following" if act == "follow" else ("Liked" if act == "like" else "Commented"),
+                detail_value=False)
+            _cancel_task(pr, task["id"])
+            continue
         except Shield as e:
             stat_bump("shield"); stat_bump("failed")
             log(f"SHIELD IG: {e} tahap={e.stage} HTTP {e.status} "
-                f"respons={e.body[:200]}. Eksekusi IG: GAGAL (shield). "
+                f"respons={e.body}. Eksekusi IG: GAGAL (shield). "
                 "Berhenti total, task dibatalkan.")
             if _RUN_STATS is not None:
                 _RUN_STATS["stopped"] = f"shield Instagram: {e}"
@@ -3114,7 +3346,7 @@ def run_cookie_mode(cfg, max_tasks):
             ok = False
         log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'} task={task['id']} "
             f"aksi={act} HTTP {ig.last_status} tahap={ig.last_stage} "
-            f"respons={ig.last_body[:200]}"
+            f"respons={ig.last_body}"
             + (f" ({err})" if err else ""))
         if not ok:
             stat_bump("failed")
@@ -3146,7 +3378,7 @@ def run_cookie_mode(cfg, max_tasks):
                 check = pr.post(
                     f"https://pr.social/api/tasks/{task['id']}/api-check",
                     json={}, timeout=30)
-                log(f"Check HTTP {check.status_code}: {check.text[:400]}")
+                log("Check " + summarize_response(check.status_code, check.text, check.headers))
                 if check.status_code >= 500 and attempt == 1:
                     countdown(random.randint(10, 20),
                               "Check 5xx, ulangi sekali")
@@ -3443,9 +3675,13 @@ def _main_inner():
                 log(f"Like postingan penanda {a['post_url']} ...")
                 try:
                     log(f"Hasil like penanda: {ig.like(mid, code=a['post_url'].rstrip('/').split('/')[-1])} HTTP {ig.last_status}")
-                except Shield as e:
-                    log(f"SHIELD saat confirm: {e}")
-                    notify(f"Bot PR.SOCIAL berhenti saat confirm: shield ({e}).")
+                except (Shield, SessionDead) as e:
+                    log(f"Berhenti saat confirm: {e}")
+                    notify(f"Bot PR.SOCIAL berhenti saat confirm: {e}.")
+                    return
+                except IgTaskFailed as e:
+                    log(f"Like penanda gagal biasa: {e}. "
+                        "Confirm belum selesai, berhenti run ini.")
                     return
                 time.sleep(20)
                 log(f"Status confirm sesudah like: {api.confirm_state(username)}")
@@ -3515,7 +3751,7 @@ def _main_inner():
                 except RateLimited as e:
                     stat_bump("rate_limited"); stat_bump("failed")
                     log(f"RATE-LIMIT IG 429 tahap={e.stage} "
-                        f"retry-after={e.retry_after} respons={e.body[:200]}")
+                        f"retry-after={e.retry_after} respons={e.body}")
                     if rate_limited_once or ig.consecutive_429 >= 2:
                         if _RUN_STATS is not None:
                             _RUN_STATS["stopped"] = "429 berulang"
@@ -3530,10 +3766,39 @@ def _main_inner():
                         return
                     countdown(cool, "Cooldown 429, hormati Retry-After")
                     continue
+                except SessionDead as e:
+                    stat_bump("failed")
+                    log(f"COOKIE IG MATI: {e} tahap={e.stage} "
+                        f"HTTP {e.status}. Berhenti total, export "
+                        "cookie baru lalu setup ulang.")
+                    if _RUN_STATS is not None:
+                        _RUN_STATS["stopped"] = "cookie IG mati/belum login"
+                    notify("Bot PR.SOCIAL berhenti: cookie IG mati/"
+                           "belum login. Export cookie baru lalu "
+                           "setup ulang.")
+                    return
+                except IgTaskFailed as e:
+                    # Target 404 / gagal biasa: bukan shield, lanjut
+                    # order berikutnya.
+                    stat_bump("failed")
+                    progressed = True
+                    log(f"Eksekusi IG: GAGAL order={oid} aksi={kind} "
+                        f"{e} tahap={e.stage} HTTP {e.status}. "
+                        "Lanjut order berikutnya.")
+                    show_task_panel(
+                        tugas=f"Instagram {kind.capitalize()}",
+                        reward=order.get("reward"), link=order.get("url"),
+                        username=tgt or "-", status=str(e),
+                        eligible=False, account=username, wait="-",
+                        action_label=f"Auto {kind.capitalize()} Instagram",
+                        ok=False,
+                        detail_label="Following" if kind == "follow" else "Liked",
+                        detail_value=False)
+                    continue
                 except Shield as e:
                     stat_bump("shield"); stat_bump("failed")
                     log(f"SHIELD: Instagram memberi sinyal {e} tahap={e.stage} "
-                        f"HTTP {e.status} respons={e.body[:200]}. Berhenti total.")
+                        f"HTTP {e.status} respons={e.body}. Berhenti total.")
                     if _RUN_STATS is not None:
                         _RUN_STATS["stopped"] = f"shield Instagram: {e}"
                     notify(f"Bot PR.SOCIAL berhenti: shield Instagram ({e}). "
@@ -3560,7 +3825,7 @@ def _main_inner():
                     progressed = True
                     log(f"[{done}/{target}] {kind} @{tgt} "
                         f"+${order.get('reward')} report={res.get('settled')} "
-                        f"IG HTTP {ig.last_status} respons={ig.last_body[:200]}")
+                        f"IG HTTP {ig.last_status} respons={ig.last_body}")
                     show_task_panel(
                         tugas=f"Instagram {kind.capitalize()}",
                         reward=order.get("reward"), link=order.get("url"),
@@ -3576,7 +3841,7 @@ def _main_inner():
                     stat_bump("failed")
                     log(f"Eksekusi IG: GAGAL order={order.get('order_id')} "
                         f"aksi={kind} HTTP {ig.last_status} "
-                        f"tahap={ig.last_stage} respons={ig.last_body[:200]}")
+                        f"tahap={ig.last_stage} respons={ig.last_body}")
                     show_task_panel(
                         tugas=f"Instagram {kind.capitalize()}",
                         reward=order.get("reward"), link=order.get("url"),

@@ -172,3 +172,11 @@ kalau cookie pernah terekspos, lalu ambil cookie fresh.
   bila jaringan/5xx. Mode API: order divalidasi sebelum aksi,
   duplikat tidak dikerjakan dua kali, report gagal tidak
   membunuh run.
+- Profil target 404 (exe-v17): bukan shield. Task dicatat gagal,
+  di-cancel, bot lanjut task berikutnya. Cookie IG mati dibedakan
+  lewat cek akun sendiri (current_user): sesi hidup = target tidak
+  ditemukan, sesi mati = berhenti total dengan alasan jelas, export
+  cookie baru. Shield hanya feedback/checkpoint/challenge/spam/
+  action blocked dan 429 berulang. Badan respons HTML tidak masuk
+  panel/log mentah, diringkas satu baris (mis. "HTTP 404 halaman
+  tidak ditemukan"), panel tetap rapi walau status panjang.
