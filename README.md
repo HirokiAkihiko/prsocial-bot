@@ -43,16 +43,22 @@ python bot.py --live     # eksekusi beneran
 - Tampilan panel per task (bingkai hijau PR.SOCIAL, pohon cabang)
   pakai library rich; kalau rich tidak ada, fallback ANSI manual.
   Demo tanpa eksekusi: python bot.py --demo-panel
-- Jeda aman anti banned (acak, tampil hitung mundur di layar):
-  sebelum ambil task 5-15 dtk; sesudah start, sebelum aksi IG
-  8-25 dtk; sesudah aksi, sebelum check/report 30-60 dtk;
-  antar task follow 90-180 dtk, like 60-120 dtk, comment
-  120-240 dtk; istirahat panjang 5-10 menit tiap 5 task;
-  batas keras 15 task/jam; mode API istirahat 30 menit tiap
-  20 task. Target harian acak 50-80 task lalu berhenti.
-- PERINGATAN: jeda ini MENGURANGI risiko banned/pembatasan,
-  BUKAN jaminan aman. Akun pemilik bot ini sendiri kena
-  pembatasan pr.social 23 Des 2026 walau sudah pakai jeda.
+- Jeda default (tampil hitung mundur di layar): sebelum ambil
+  task 5-15 dtk; sesudah start, sebelum aksi IG acak 20-30 dtk;
+  sesudah aksi, sebelum check/report acak 20-30 dtk; antar task
+  25 dtk; istirahat panjang 5-10 menit tiap 5 task; batas keras
+  15 task/jam; mode API istirahat 30 menit tiap 20 task.
+  Target harian acak 50-80 task lalu berhenti.
+- Menu 4 "Atur jeda" di menu utama mengubah jeda aksi/check
+  min-max dan jeda antar task (Enter = tetap, validasi
+  0-3600 dtk), tersimpan di config.json "delays" dan berlaku
+  run berikutnya. Menu utama dan log berwarna (sukses hijau,
+  gagal merah, peringatan kuning, info cyan) pakai rich/ANSI,
+  fallback teks polos di CMD Windows.
+- PERINGATAN: jeda pendek 20-30/25 dtk MENAIKKAN risiko
+  banned/pembatasan dibanding jeda panjang. Jeda mengurangi
+  risiko, BUKAN jaminan aman. Akun pemilik bot ini sendiri kena
+  pembatasan pr.social 23 Des 2026, akun client kena HTTP 429.
   Pakai akun cadangan, jangan akun utama, berhenti kalau ada
   sinyal spam/checkpoint/429.
 - Batas harian per aksi (default follow 40, like 60, comment 20
