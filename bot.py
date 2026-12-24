@@ -23,7 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v13"
+BOT_VERSION = "exe-v14"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -233,6 +233,8 @@ def _normalize_profile(raw, cfg=None):
                               or f"accounts/{slug}/pr_cookies.txt"),
         "user_agent": str(raw.get("user_agent") or ""),
     })
+    if isinstance(raw.get("fingerprint"), dict):
+        prof["fingerprint"] = raw["fingerprint"]
     return prof
 
 def ensure_accounts(cfg):
@@ -318,8 +320,11 @@ def resolve_account_config(cfg=None, selector=None, make_active=False):
             if profile.get(k) not in (None, ""):
                 effective[k]=profile[k]
         # Override per akun bila memang diisi di profil.
-        for k in ("daily_limits","task_types","delays"):
+        for k in ("daily_limits","task_types","delays",
+                  "fingerprint_enabled"):
             if k in profile: effective[k]=profile[k]
+        if isinstance(profile.get("fingerprint"), dict):
+            effective["fingerprint"]=profile["fingerprint"]
         effective["_account_key"]=_profile_key(profile)
         effective["_account_label"]=profile.get("label") or profile.get("ig_username") or "-"
         effective["_account_profile"]=profile
@@ -573,6 +578,8 @@ def begin_run(cfg, mode="-"):
     log(f"Jeda aktif: {delays_summary()}; batas "
         f"{MAX_TASKS_PER_HOUR} task/jam, istirahat panjang tiap "
         f"{LONG_REST_EVERY} task")
+    log(f"Fingerprint: {fingerprint_summary(_RUN_CFG)} "
+        "(menu 10; bukan jaminan anti-banned)")
     _RUN_LINES.clear()
     log(f"Kuota hari ini: {_QUOTA.summary()}")
     if log_sending_enabled():
@@ -935,6 +942,9 @@ def show_main_menu(cfg=None):
          (f"aktif {active.get('ig_username') or active.get('label')}, "
           f"{len(profiles)} akun tersimpan" if active else
           "belum ada akun, setup dulu di menu 1"), "cyan"),
+        ("10", "Fingerprint anti-banned",
+         fingerprint_summary(effective)
+         + ", bukan jaminan anti-banned", "yellow"),
         ("0", "Keluar", "", "red"),
     ]
     if _console is not None:
@@ -951,6 +961,8 @@ def show_main_menu(cfg=None):
             t.append(quota + "\n")
             t.append("Jeda: ", style="bold cyan")
             t.append(delays_summary(d) + "\n")
+            t.append("Fingerprint: ", style="bold cyan")
+            t.append(fingerprint_summary(effective) + "\n")
             t.append(f"Batas: {MAX_TASKS_PER_HOUR} task/jam, "
                      "istirahat panjang tiap "
                      f"{LONG_REST_EVERY} task\n\n", style="dim")
@@ -975,6 +987,8 @@ def show_main_menu(cfg=None):
     print(_ansi("cyan", "Pilihan task: ") + task_types_summary(effective))
     print(_ansi("cyan", "Kuota hari ini: ") + quota)
     print(_ansi("cyan", "Jeda: ") + delays_summary(d))
+    print(_ansi("cyan", "Fingerprint: ")
+          + fingerprint_summary(effective))
     for num, name, desc, color in options:
         line = _ansi("bold", _ansi(color, f"{num}. {name}"))
         if desc:
@@ -1092,6 +1106,7 @@ def _print_accounts(cfg):
               f"{'ada' if pr_ok else 'belum ada'} "
               f"({prof.get('pr_cookie_file')})")
         print(f"     kuota hari ini: {_quota_summary_readonly(eff)}")
+        print(f"     fingerprint: {fingerprint_summary(eff)}")
     print(" * = akun aktif")
     return profiles
 
@@ -1398,16 +1413,101 @@ def client_hints(ua):
         hints["sec-ch-ua-platform"] = '"macOS"'
     return hints
 
-def session_with(cookies, referer, ua=None):
+def _ordered_browser_headers(ua, referer, fingerprint=None):
+    """Header dengan urutan seperti Chrome Android asli: Client
+    Hints dulu, lalu User-Agent, Accept, Referer, encoding,
+    bahasa. requests/urllib3 mengirim header mengikuti urutan
+    dict ini; urutan acak khas library Python adalah tanda bot."""
+    fp = fingerprint or {}
+    hints = client_hints(ua)
+    headers = {}
+    for k in ("sec-ch-ua", "sec-ch-ua-full-version-list",
+              "sec-ch-ua-mobile", "sec-ch-ua-model",
+              "sec-ch-ua-platform", "sec-ch-ua-platform-version",
+              "sec-ch-ua-arch", "sec-ch-ua-bitness"):
+        if k in hints:
+            headers[k] = hints[k]
+    headers["User-Agent"] = ua
+    headers["Accept"] = ("text/html,application/xhtml+xml,"
+                         "application/xml;q=0.9,image/avif,image/webp,"
+                         "image/apng,*/*;q=0.8")
+    if referer:
+        headers["Referer"] = referer
+    headers["Accept-Encoding"] = "gzip, deflate, br"
+    headers["Accept-Language"] = fp.get(
+        "accept_language", "id-ID,id;q=0.9,en;q=0.8")
+    return headers
+
+def _cookie_items(session):
+    """Isi cookie jar sebagai dict, untuk requests maupun
+    curl_cffi (API jar-nya beda)."""
+    jar = getattr(session, "cookies", None)
+    if jar is None:
+        return {}
+    get_dict = getattr(jar, "get_dict", None)
+    if callable(get_dict):
+        try:
+            return {k: v for k, v in get_dict().items() if v}
+        except Exception:
+            pass
+    out = {}
+    try:
+        for c in jar:
+            name = getattr(c, "name", None)
+            value = getattr(c, "value", None)
+            if name and value:
+                out[name] = value
+    except Exception:
+        pass
+    return out
+
+def _make_session(fingerprint=None):
+    """Sesi HTTP. Fingerprint NYALA + curl_cffi tersedia =
+    TLS impersonation Chrome (JA3/JA4 + HTTP2 seperti browser).
+    Tidak tersedia/gagal = requests biasa. Tidak pernah crash
+    hanya karena library opsional ini absen."""
+    if fingerprint:
+        try:
+            from curl_cffi import requests as _cffi_requests
+            target = fingerprint.get("impersonate") or "chrome120"
+            try:
+                s = _cffi_requests.Session(impersonate=target)
+            except Exception:
+                s = _cffi_requests.Session(impersonate="chrome120")
+                target = "chrome120"
+            s._tls_mode = f"curl_cffi {target}"
+            return s
+        except Exception:
+            pass
     s = requests.Session()
-    ua = ua or UA
-    headers = {"User-Agent": ua, "Referer": referer,
-               "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
-               "Accept-Encoding": "gzip, deflate, br"}
-    headers.update(client_hints(ua))
-    s.headers.update(headers)
+    s._tls_mode = "requests"
+    return s
+
+def session_with(cookies, referer, ua=None, fingerprint=None):
+    ua = ua or (fingerprint or {}).get("user_agent") or UA
+    s = _make_session(fingerprint)
+    if fingerprint:
+        headers = _ordered_browser_headers(ua, referer, fingerprint)
+        try:
+            s.headers.clear()
+        except Exception:
+            pass
+        s.headers.update(headers)
+    else:
+        headers = {"User-Agent": ua, "Referer": referer,
+                   "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+                   "Accept-Encoding": "gzip, deflate, br"}
+        headers.update(client_hints(ua))
+        s.headers.update(headers)
     for k, v in cookies.items():
-        s.cookies.set(k, v)
+        try:
+            s.cookies.set(k, v)
+        except Exception:
+            try:
+                s.cookies.update({k: v})
+            except Exception:
+                pass
+    s._fingerprint = fingerprint
     return s
 
 def ensure_user_agent(cfg):
@@ -1455,6 +1555,263 @@ def ensure_user_agent(cfg):
     return ua
 
 
+# ---------- Fingerprint per akun (menu 10, default MATI) ----------
+# NYALA: satu akun satu profil sidik jari tetap (User-Agent, Client
+# Hints, model/platform, bahasa, zona waktu) yang realistis dan
+# berbeda antar akun di mesin yang sama, urutan header seperti
+# Chrome Android, TLS impersonation via curl_cffi bila tersedia.
+# MATI (default): perilaku lama persis.
+# RISIKO: ini hanya mengurangi kemiripan sidik jari antar akun.
+# BUKAN jaminan anti-banned. Instagram tetap melihat pola perilaku
+# (volume, jeda, urutan aksi) dan alamat IP; akun tetap bisa kena
+# pembatasan/checkpoint/429. Nyalakan hanya dengan sadar risiko itu.
+FINGERPRINT_RISK = (
+    "RISIKO FINGERPRINT: fitur ini hanya mengurangi kemiripan "
+    "sidik jari antar akun di mesin yang sama. Ini BUKAN jaminan "
+    "anti-banned. Instagram tetap melihat pola perilaku (volume, "
+    "jeda, urutan aksi) dan alamat IP kamu; akun tetap bisa kena "
+    "pembatasan, checkpoint, atau HTTP 429. Default-nya MATI; "
+    "nyalakan hanya kalau paham risikonya.")
+
+# Perangkat Android + versi Chrome yang realistis dan saling cocok.
+# Chrome dibatasi <=131 supaya target impersonate curl_cffi ada.
+_FP_DEVICES = [
+    ("SM-S918B", "13", "120.0.6099.230"),
+    ("SM-A546E", "14", "124.0.6367.82"),
+    ("SM-S928B", "14", "131.0.6778.135"),
+    ("SM-A356E", "14", "128.0.6613.88"),
+    ("Pixel 8", "14", "125.0.6422.165"),
+    ("Pixel 7a", "13", "119.0.6045.193"),
+    ("2211133C", "13", "119.0.6045.193"),
+    ("Redmi Note 11 Pro 5G", "12", "118.0.5993.80"),
+    ("23049RAD8C", "13", "122.0.6261.64"),
+    ("CPH2557", "14", "126.0.6478.122"),
+    ("V2312", "14", "127.0.6533.103"),
+    ("XQ-DQ72", "13", "121.0.6167.164"),
+]
+_FP_LANGUAGES = [
+    ("id-ID", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"),
+    ("id-ID", "id-ID,id;q=0.9,en;q=0.8"),
+    ("id", "id,id-ID;q=0.9,en-US;q=0.8,en;q=0.7"),
+    ("en-US", "en-US,en;q=0.9,id;q=0.8"),
+]
+# Zona waktu disimpan di profil supaya konsisten per akun.
+# Chrome asli TIDAK mengirim header zona waktu, jadi bot juga
+# tidak mengirim header nonstandar (itu justru tanda bot).
+_FP_TIMEZONES = ["Asia/Jakarta", "Asia/Jakarta", "Asia/Makassar"]
+# Target impersonate curl_cffi yang dikenal, dari tua ke baru.
+_FP_IMPERSONATE = [99, 100, 101, 104, 107, 110, 116, 119, 120,
+                   123, 124, 131]
+
+def _impersonate_target(chrome_full):
+    try:
+        major = int(str(chrome_full).split(".")[0])
+    except (TypeError, ValueError):
+        return "chrome120"
+    ok = [v for v in _FP_IMPERSONATE if v <= major]
+    return f"chrome{ok[-1]}" if ok else "chrome120"
+
+def _ua_parts(ua):
+    """Model, versi Android, versi Chrome dari User-Agent."""
+    chrome = re.search(r"Chrome/(\d+(?:\.\d+)*)", ua or "")
+    android = re.search(r"Android (\d+(?:\.\d+)*)", ua or "")
+    model = re.search(r"Android [^;]+;\s*([^)]+)\)", ua or "")
+    return (model.group(1).strip() if model else "",
+            android.group(1) if android else "",
+            chrome.group(1) if chrome else "")
+
+def fingerprint_enabled(cfg=None):
+    """Default MATI. Hanya nyala bila config eksplisit menyalakan
+    ("fingerprint_enabled": true atau "fingerprint": {"enabled":
+    true}), global atau override per akun."""
+    cfg = cfg or {}
+    if "fingerprint_enabled" in cfg:
+        return _as_bool(cfg.get("fingerprint_enabled"), False)
+    raw = cfg.get("fingerprint")
+    if isinstance(raw, dict) and "enabled" in raw:
+        return _as_bool(raw.get("enabled"), False)
+    return False
+
+def generate_fingerprint(account_key, existing_ua="", taken=()):
+    """Profil sidik jari satu akun. Deterministik dari kunci akun
+    + device ID (config hilang pun profil yang sama terbentuk
+    lagi), berbeda antar akun, dan menghindari kombinasi
+    UA+bahasa yang sudah dipakai akun lain di mesin ini.
+    UA lama akun dipertahankan bila ada: ganti perangkat di
+    tengah riwayat akun justru mencolok."""
+    import hashlib
+    taken = set(taken or ())
+    salt = 0
+    while True:
+        seed = hashlib.sha256(
+            f"{account_key}|{device_id()}|{salt}".encode()
+        ).hexdigest()
+        rng = random.Random(int(seed[:16], 16))
+        lang, accept_lang = _FP_LANGUAGES[
+            rng.randrange(len(_FP_LANGUAGES))]
+        tz = _FP_TIMEZONES[rng.randrange(len(_FP_TIMEZONES))]
+        if existing_ua and "Chrome/" in existing_ua:
+            ua = existing_ua
+            model, android, chrome = _ua_parts(ua)
+            platform = "Android" if "Android" in ua else ""
+        else:
+            model, android, chrome = _FP_DEVICES[
+                rng.randrange(len(_FP_DEVICES))]
+            ua = (f"Mozilla/5.0 (Linux; Android {android}; {model}) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  f"Chrome/{chrome} Mobile Safari/537.36")
+            platform = "Android"
+        combo = (ua, accept_lang)
+        # Akun tanpa UA lama wajib beda perangkat dari akun lain.
+        # UA lama yang sama di dua akun tidak bisa dihindari tanpa
+        # ganti perangkat; bedakan lewat bahasa/zona waktu saja.
+        ua_taken = any(ua == t[0] for t in taken)
+        if salt > 20 or (combo not in taken
+                         and (existing_ua or not ua_taken)):
+            break
+        salt += 1
+    return {
+        "user_agent": ua,
+        "model": model,
+        "platform": platform,
+        "platform_version": android,
+        "chrome_version": chrome,
+        "language": lang,
+        "accept_language": accept_lang,
+        "timezone": tz,
+        "impersonate": _impersonate_target(chrome),
+    }
+
+def _valid_fingerprint(fp):
+    return (isinstance(fp, dict)
+            and bool(fp.get("user_agent"))
+            and "Chrome/" in str(fp.get("user_agent")))
+
+def ensure_fingerprint(cfg):
+    """Profil fingerprint akun ini bila fitur NYALA, else None.
+    Profil dibuat sekali lalu tersimpan di config.json (per akun
+    di "accounts" + cermin "fingerprints"), dipakai tetap tiap
+    run. Sekalian jadikan UA profil sebagai UA akun."""
+    if not fingerprint_enabled(cfg):
+        cfg["_fingerprint"] = None
+        return None
+    acct = str(cfg.get("_account_key") or cfg.get("ig_username")
+               or "_default")
+    profile = cfg.get("_account_profile") or {}
+    fp = profile.get("fingerprint") or cfg.get("fingerprint")
+    if not _valid_fingerprint(fp):
+        on_disk = load_config()
+        disk_profiles = ensure_accounts(on_disk)
+        disk_prof = find_account(on_disk, acct) or {}
+        fp = disk_prof.get("fingerprint") or (
+            on_disk.get("fingerprints") or {}).get(acct)
+        if not _valid_fingerprint(fp):
+            taken = []
+            for p in disk_profiles:
+                other = p.get("fingerprint") or {}
+                if _profile_key(p).lower() != acct.lower() \
+                        and _valid_fingerprint(other):
+                    taken.append((other.get("user_agent"),
+                                  other.get("accept_language")))
+            # UA lama hanya milik akun ini: dari profilnya atau
+            # user_agents[username]. cfg["user_agent"] adalah
+            # cermin akun aktif, jangan wariskan ke akun lain.
+            existing_ua = (profile.get("user_agent")
+                           or (cfg.get("user_agents") or {}).get(
+                               cfg.get("ig_username") or "")
+                           or (cfg.get("user_agent")
+                               if not profile else "")
+                           or "")
+            fp = generate_fingerprint(acct, existing_ua, taken)
+        # Simpan: profil akun + cermin per akun + UA akun.
+        for p in disk_profiles:
+            if _profile_key(p).lower() == acct.lower():
+                p["fingerprint"] = fp
+                p["user_agent"] = fp["user_agent"]
+        on_disk["accounts"] = disk_profiles
+        on_disk.setdefault("fingerprints", {})[acct] = fp
+        on_disk.setdefault("user_agents", {})[
+            cfg.get("ig_username") or acct] = fp["user_agent"]
+        active = find_account(on_disk)
+        if active and _profile_key(active).lower() == acct.lower():
+            on_disk["user_agent"] = fp["user_agent"]
+        try:
+            save_config(on_disk)
+            log(f"Profil fingerprint akun {acct} tersimpan di "
+                "config, dipakai tetap tiap run.")
+        except OSError:
+            pass  # gagal simpan bukan alasan crash
+    cfg["_fingerprint"] = fp
+    cfg["fingerprint"] = fp
+    cfg["user_agent"] = fp["user_agent"]
+    return fp
+
+def fingerprint_summary(cfg=None):
+    cfg = cfg or {}
+    if not fingerprint_enabled(cfg):
+        return "MATI (default)"
+    fp = cfg.get("_fingerprint") or cfg.get("fingerprint")
+    if _valid_fingerprint(fp):
+        return (f"NYALA ({fp.get('model') or '-'}, "
+                f"Chrome {str(fp.get('chrome_version') or '-').split('.')[0]}, "
+                f"{fp.get('language') or '-'}, "
+                f"{fp.get('timezone') or '-'})")
+    return "NYALA (profil dibuat saat run pertama)"
+
+def fingerprint_menu():
+    """Menu 10: nyala/matikan fingerprint per akun. Default MATI,
+    tulisan risiko selalu tampil sebelum user memutuskan."""
+    cfg = load_config()
+    effective = resolve_account_config(cfg)
+    now = fingerprint_enabled(effective)
+    print()
+    print(_ansi("bold", _ansi("yellow",
+                "=== Fingerprint anti-banned ===")))
+    print(_ansi("bold", _ansi("yellow", FINGERPRINT_RISK)))
+    print("Saat NYALA: satu akun satu profil sidik jari tetap "
+          "(User-Agent, Client Hints, model/platform, bahasa, "
+          "zona waktu), berbeda antar akun di mesin yang sama, "
+          "urutan header seperti Chrome Android, dan TLS "
+          "impersonation (curl_cffi) bila library-nya tersedia "
+          "di EXE; bila tidak, requests biasa.")
+    print("Saat MATI: perilaku bot seperti sebelumnya.")
+    print(f"Sekarang: {fingerprint_summary(effective)}")
+    raw = input("Ketik on untuk menyalakan, off untuk mematikan, "
+                "Enter = tetap: ").strip().lower()
+    if raw in ("on", "nyala", "1"):
+        cfg["fingerprint_enabled"] = True
+    elif raw in ("off", "mati", "0"):
+        cfg["fingerprint_enabled"] = False
+    else:
+        print("Tidak berubah.")
+        return now
+    try:
+        save_config(cfg)
+    except OSError as e:
+        print(_ansi("red", f"Gagal simpan config.json: {e}"))
+        return now
+    if cfg["fingerprint_enabled"]:
+        # Buat profil akun aktif sekarang supaya konsisten sejak
+        # run pertama, bukan berubah-ubah.
+        eff = resolve_account_config(load_config())
+        fp = ensure_fingerprint(eff)
+        print(_ansi("green", "Fingerprint NYALA: "
+                    + fingerprint_summary(eff)))
+        if fp:
+            print(f"Profil akun aktif: {fp.get('model')}, "
+                  f"Android {fp.get('platform_version')}, "
+                  f"Chrome {fp.get('chrome_version')}, "
+                  f"bahasa {fp.get('language')}, "
+                  f"zona waktu {fp.get('timezone')}, "
+                  f"TLS {fp.get('impersonate')} (bila curl_cffi ada).")
+        print(_ansi("bold", _ansi("yellow", FINGERPRINT_RISK)))
+    else:
+        print(_ansi("green", "Fingerprint MATI. Perilaku bot "
+                    "kembali seperti sebelumnya; profil tersimpan "
+                    "tidak dipakai."))
+    return cfg["fingerprint_enabled"]
+
+
 class Shield(Exception):
     """Instagram memberi sinyal berhenti keras:
     feedback_required/checkpoint/challenge/action blocked/spam.
@@ -1496,10 +1853,11 @@ class Instagram:
     urutan manusiawi (buka profil -> jeda -> aksi), request
     seperlunya (uid di-cache, tidak polling profil)."""
 
-    def __init__(self, cookies, ua=None):
-        self.ua = ua or UA
+    def __init__(self, cookies, ua=None, fingerprint=None):
+        self.fingerprint = fingerprint
+        self.ua = ua or (fingerprint or {}).get("user_agent") or UA
         self.s = session_with(cookies, "https://www.instagram.com/",
-                              self.ua)
+                              self.ua, fingerprint=fingerprint)
         self.csrf = cookies.get("csrftoken", "")
         self.user_id = cookies.get("ds_user_id", "")
         self.www_claim = "0"
@@ -1512,6 +1870,37 @@ class Instagram:
         self.consecutive_429 = 0
 
     def _headers(self, referer=None, post=False):
+        if self.fingerprint:
+            # Urutan seperti XHR Chrome Android: Client Hints,
+            # header IG, lalu fetch metadata. Bahasa dari profil.
+            h = {}
+            hints = client_hints(self.ua)
+            for k in ("sec-ch-ua", "sec-ch-ua-full-version-list",
+                      "sec-ch-ua-mobile", "sec-ch-ua-model",
+                      "sec-ch-ua-platform",
+                      "sec-ch-ua-platform-version",
+                      "sec-ch-ua-arch", "sec-ch-ua-bitness"):
+                if k in hints:
+                    h[k] = hints[k]
+            h["X-CSRFToken"] = self.csrf
+            h["X-IG-App-ID"] = "936619743392459"
+            h["X-IG-WWW-Claim"] = self.www_claim
+            h["X-Requested-With"] = "XMLHttpRequest"
+            h["User-Agent"] = self.ua
+            h["Accept"] = "*/*"
+            if referer:
+                h["Referer"] = referer
+            h["Accept-Encoding"] = "gzip, deflate, br"
+            h["Accept-Language"] = self.fingerprint.get(
+                "accept_language", "id-ID,id;q=0.9,en;q=0.8")
+            h["sec-fetch-dest"] = "empty"
+            h["sec-fetch-mode"] = "cors"
+            h["sec-fetch-site"] = "same-origin"
+            if post:
+                h["Origin"] = "https://www.instagram.com"
+                h["Content-Type"] = \
+                    "application/x-www-form-urlencoded"
+            return h
         h = {
             "Accept": "*/*",
             "X-CSRFToken": self.csrf,
@@ -1536,9 +1925,9 @@ class Instagram:
         claim = r.headers.get("x-ig-set-www-claim")
         if claim:
             self.www_claim = claim
-        for c in self.s.cookies:
-            if c.name == "csrftoken" and c.value:
-                self.csrf = c.value
+        csrf = _cookie_items(self.s).get("csrftoken")
+        if csrf:
+            self.csrf = csrf
         self.last_status = r.status_code
         self.last_body = redact((r.text or "")[:300].replace("\n", " "))
 
@@ -1567,7 +1956,7 @@ class Instagram:
         return r
 
     def sync_cookies(self, path):
-        jar = {c.name: c.value for c in self.s.cookies if c.value}
+        jar = _cookie_items(self.s)
         if "sessionid" in jar:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("; ".join(f"{k}={v}" for k, v in jar.items()) + "\n")
@@ -1665,8 +2054,9 @@ class PrSocial:
     """Klien cookie pr.social. Endpoint task diisi dari hasil pemetaan
     dashboard (config.json -> prsocial_endpoints)."""
 
-    def __init__(self, cookies, endpoints):
-        self.s = session_with(cookies, "https://pr.social/dashboard")
+    def __init__(self, cookies, endpoints, ua=None, fingerprint=None):
+        self.s = session_with(cookies, "https://pr.social/dashboard",
+                              ua, fingerprint=fingerprint)
         self.ep = endpoints
 
     def check(self):
@@ -1698,10 +2088,16 @@ class PrSocialAPI:
 
     BASE = "https://api.pr.social/api/v1"
 
-    def __init__(self, token):
+    def __init__(self, token, ua=None, fingerprint=None):
         self.token = token
-        self.s = requests.Session()
-        self.s.headers.update({"User-Agent": UA})
+        if fingerprint:
+            self.s = session_with(
+                {}, "https://pr.social/dashboard",
+                ua or fingerprint.get("user_agent"),
+                fingerprint=fingerprint)
+        else:
+            self.s = requests.Session()
+            self.s.headers.update({"User-Agent": ua or UA})
 
     def _call(self, method, path, **kw):
         r = self.s.request(method, self.BASE + path,
@@ -1992,6 +2388,8 @@ def run_setup(new_account=False):
         "label": username, "ig_username": username,
         "api_token": token, "ig_cookie_file": ig_rel,
         "pr_cookie_file": pr_rel, "user_agent": ua,
+        # Profil fingerprint lama dipertahankan saat setup ulang.
+        "fingerprint": (existing or {}).get("fingerprint"),
     }, cfg)
     profiles = [x for x in profiles
                 if _profile_key(x).lower() != _profile_key(profile).lower()]
@@ -1999,6 +2397,7 @@ def run_setup(new_account=False):
     cfg["accounts"] = profiles
     cfg.setdefault("daily_limits", dict(DEFAULT_DAILY_LIMITS))
     cfg.setdefault("task_types", dict(DEFAULT_TASK_TYPES))
+    cfg.setdefault("fingerprint_enabled", False)
     cfg.setdefault("daily_target_min", 50)
     cfg.setdefault("daily_target_max", 80)
     cfg["telegram_bot_token"] = tg_token
@@ -2019,10 +2418,11 @@ def run_setup(new_account=False):
     return profile
 
 
-def discover_web_endpoints(pr_cookies, ua):
+def discover_web_endpoints(pr_cookies, ua, fingerprint=None):
     """Ambil HTML /tasks terautentikasi, unduh script halamannya,
     ekstrak endpoint ask() untuk mode cookie."""
-    s = session_with(pr_cookies, "https://pr.social/tasks", ua)
+    s = session_with(pr_cookies, "https://pr.social/tasks", ua,
+                     fingerprint=fingerprint)
     r = s.get("https://pr.social/tasks", timeout=30)
     scripts = sorted(set(re.findall(r'/cab/[A-Za-z0-9_.-]+\.js', r.text)))
     endpoints = set()
@@ -2032,8 +2432,9 @@ def discover_web_endpoints(pr_cookies, ua):
         endpoints.update(re.findall(r"ask\(['\"](?:GET|POST)['\"],\s*`([^`]+)`", js))
     return scripts, sorted(endpoints)
 
-def web_tasks_dump(pr_cookies, ua):
-    s = session_with(pr_cookies, "https://pr.social/tasks", ua)
+def web_tasks_dump(pr_cookies, ua, fingerprint=None):
+    s = session_with(pr_cookies, "https://pr.social/tasks", ua,
+                     fingerprint=fingerprint)
     r = s.get("https://pr.social/tasks", timeout=30)
     m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
     if not m:
@@ -2080,12 +2481,19 @@ def _cancel_task(pr, task_id):
 def run_cookie_mode(cfg, max_tasks):
     cfg = resolve_account_config(cfg, cfg.get("_account_key")
                                  if isinstance(cfg, dict) else None)
-    ua = ensure_user_agent(cfg)
+    fp = ensure_fingerprint(cfg)
+    ua = fp["user_agent"] if fp else ensure_user_agent(cfg)
     pr = session_with(load_cookies(_safe_base_path(
                       cfg.get("pr_cookie_file", "pr_cookies.txt"))),
-                      "https://pr.social/tasks", ua)
+                      "https://pr.social/tasks", ua, fingerprint=fp)
     ig = Instagram(load_cookies(_safe_base_path(
-                   cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
+                   cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua,
+                   fingerprint=fp)
+    if fp:
+        log(f"Fingerprint NYALA: {fingerprint_summary(cfg)}; "
+            f"TLS IG {getattr(ig.s, '_tls_mode', 'requests')}, "
+            f"TLS pr.social {getattr(pr, '_tls_mode', 'requests')}. "
+            "Bukan jaminan anti-banned.")
     username = cfg.get("ig_username")
     apply_delays(cfg)
     show_warning()
@@ -2399,6 +2807,11 @@ def _main_inner():
     if args.demo_panel:
         show_warning()
         show_main_menu(load_config())
+        print(FINGERPRINT_RISK)
+        print("Fingerprint sekarang: "
+              + fingerprint_summary(
+                  resolve_account_config(load_config()))
+              + " (menu 10, default MATI)")
         log("Task follow reward $0.0019 id contoh")
         log("Eksekusi IG: OK")
         log("Contoh log gagal: Eksekusi IG: GAGAL (contoh)")
@@ -2424,7 +2837,7 @@ def _main_inner():
         while True:
             show_main_menu(load_config())
             pilih = input(_ansi("bold", _ansi("cyan",
-                          "Pilih 1/2/3/4/5/6/7/8/9/0: "))).strip()
+                          "Pilih 1/2/3/4/5/6/7/8/9/10/0: "))).strip()
             if pilih == "1":
                 run_setup()
                 print(_ansi("green",
@@ -2453,9 +2866,12 @@ def _main_inner():
             if pilih == "9":
                 accounts_menu()
                 continue
+            if pilih == "10":
+                fingerprint_menu()
+                continue
             if pilih in ("0", "q", "keluar"):
                 return
-            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/7/8/9/0."))
+            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/7/8/9/10/0."))
     if args.setup:
         run_setup()
         return
@@ -2467,16 +2883,21 @@ def _main_inner():
     if args.web_tasks:
         cfg = resolve_account_config(load_config(), args.account or None,
                                      make_active=True)
+        fp = ensure_fingerprint(cfg)
         web_tasks_dump(load_cookies(_safe_base_path(
             cfg.get("pr_cookie_file", "pr_cookies.txt"))),
-            ensure_user_agent(cfg))
+            fp["user_agent"] if fp else ensure_user_agent(cfg),
+            fingerprint=fp)
         return
     if args.discover:
         cfg = resolve_account_config(load_config(), args.account or None,
                                      make_active=True)
+        fp = ensure_fingerprint(cfg)
         pr = load_cookies(_safe_base_path(
             cfg.get("pr_cookie_file", "pr_cookies.txt")))
-        scripts, endpoints = discover_web_endpoints(pr, ensure_user_agent(cfg))
+        scripts, endpoints = discover_web_endpoints(
+            pr, fp["user_agent"] if fp else ensure_user_agent(cfg),
+            fingerprint=fp)
         print("Script halaman:", scripts)
         print("Endpoint:")
         for e in endpoints:
@@ -2485,11 +2906,18 @@ def _main_inner():
 
     cfg = resolve_account_config(load_config(), args.account or None,
                                  make_active=True)
+    fp = ensure_fingerprint(cfg)
+    ua = fp["user_agent"] if fp else ensure_user_agent(cfg)
     ig = Instagram(load_cookies(_safe_base_path(
         cfg.get("ig_cookie_file", "ig_cookies.txt"))),
-        ensure_user_agent(cfg))
+        ua, fingerprint=fp)
+    if fp:
+        log(f"Fingerprint NYALA: {fingerprint_summary(cfg)}; "
+            f"TLS IG {getattr(ig.s, '_tls_mode', 'requests')}. "
+            "Bukan jaminan anti-banned.")
     token = cfg.get("api_token", "")
-    api = PrSocialAPI(token) if token and "GANTI" not in token else None
+    api = (PrSocialAPI(token, ua=ua, fingerprint=fp)
+           if token and "GANTI" not in token else None)
 
     log(f"Mode: {'LIVE' if args.live else 'DRY-RUN'}")
     me = ig.check(cfg.get('ig_username'))
