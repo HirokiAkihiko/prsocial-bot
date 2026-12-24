@@ -22,6 +22,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
+BOT_VERSION = "exe-v11"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -87,13 +88,56 @@ def delays_summary(d=None):
             f"antar task {d['between_tasks']} dtk, "
             f"sebelum ambil task {PRE_TASK_DELAY[0]}-{PRE_TASK_DELAY[1]} dtk")
 
+_last_delay = {}
+
+def _skewed(lo, hi):
+    """Acak tidak rata: kebanyakan di sepertiga bawah rentang,
+    sesekali mendekati atas. Pola seragam randint gampang terbaca
+    sebagai mesin; manusia tidak menunggu dengan distribusi rata."""
+    lo, hi = int(lo), int(hi)
+    if hi <= lo:
+        return lo
+    mode = lo + (hi - lo) * random.uniform(0.15, 0.45)
+    return int(round(random.triangular(lo, hi, mode)))
+
+def _human_delay(key, lo, hi, long_chance=0.08, long_extra=(25, 75)):
+    """Jeda manusiawi: distribusi miring, tidak mengulang angka yang
+    sama persis berturut-turut, dan sesekali (long_chance) jeda
+    panjang ekstra seperti orang terdistraksi. Basis tetap rentang
+    yang diatur pengguna (default aksi/check 20-30, antar task 25)."""
+    v = _skewed(lo, hi)
+    if random.random() < long_chance:
+        v += _skewed(*long_extra)
+    if _last_delay.get(key) == v:
+        v += random.choice((1, 2, 3))
+        v = max(lo, v)
+    _last_delay[key] = v
+    return v
+
 def action_delay():
-    """Jeda acak sebelum aksi IG / sebelum check-report."""
-    return random.randint(_DELAYS["action_min"], _DELAYS["action_max"])
+    """Jeda sebelum aksi IG / sebelum check-report: basis
+    action_min-action_max (default 20-30 dtk), distribusi miring,
+    sesekali jeda panjang ekstra."""
+    return _human_delay("action", _DELAYS["action_min"],
+                        _DELAYS["action_max"])
 
 def between_delay():
-    """Jeda antar task."""
-    return _DELAYS["between_tasks"]
+    """Jeda antar task: basis between_tasks (default 25 dtk) plus
+    jitter miring 0-12 dtk, sesekali jeda panjang ekstra. Angka
+    persis sama tiap task adalah pola mesin."""
+    base = _DELAYS["between_tasks"]
+    return _human_delay("between", base, base + 12,
+                        long_chance=0.08, long_extra=(30, 90))
+
+def pre_task_delay():
+    return _human_delay("pre_task", *PRE_TASK_DELAY,
+                        long_chance=0.05, long_extra=(15, 45))
+
+def profile_pause():
+    """Jeda buka profil -> klik follow, seperti orang membaca
+    profil dulu. Pendek tapi tidak nol dan tidak seragam."""
+    return _human_delay("profile", 3, 10,
+                        long_chance=0.10, long_extra=(8, 25))
 
 def load_config():
     try:
@@ -159,7 +203,29 @@ def _log_kind(msg):
         return "green"
     return "cyan"
 
+_SECRET_PATTERNS = [
+    # cookie sesi / csrf / token apa pun bentuknya: nama=nilai
+    (re.compile(r"(?i)\b(sessionid|csrftoken|ds_user_id|mid|ig_did|datr|"
+                r"rur|shbid|shbts|laravel_session|xsrf-token|"
+                r"remember_web(?:_\w+)?|cf_clearance|__cf_bm|phpsessid|"
+                r"auth_token|api_token|telegram_bot_token|password|"
+                r"cookie)\s*[:=]\s*[^\s;,\"]+"), r"\1=<disensor>"),
+    (re.compile(r"\bprsa_[A-Za-z0-9_\-]{8,}"), "prsa_<disensor>"),
+    (re.compile(r"\bbot\d{6,}:[A-Za-z0-9_\-]{20,}"), "bot<disensor>"),
+    (re.compile(r"(?i)\b(sessionid|csrftoken)\b\s+"
+                r"[A-Za-z0-9%]{16,}"), r"\1 <disensor>"),
+]
+
+def redact(text):
+    """Sensor cookie/token dari teks sebelum masuk layar/log/ekspor.
+    Log diagnostik harus aman dikirim client ke penjual."""
+    out = str(text)
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
 def log(msg, kind=None):
+    msg = redact(msg)
     stamp = f"[{datetime.now():%Y-%m-%d %H:%M:%S}]"
     line = f"{stamp} {msg}"
     print(_ansi("dim", stamp) + " " + _ansi(kind or _log_kind(msg), msg),
@@ -276,13 +342,22 @@ _NOTIFIER = None
 _RUN_CFG = {}
 _RUN_STATS = None
 
-def begin_run(cfg):
+def begin_run(cfg, mode="-"):
     global _QUOTA, _NOTIFIER, _RUN_CFG, _RUN_STATS
     _RUN_CFG = cfg or {}
     _QUOTA = DailyQuota(_RUN_CFG)
     _NOTIFIER = TelegramNotifier(_RUN_CFG)
     _RUN_STATS = {"done": 0, "reward": 0.0, "reward_known": False,
-                  "stopped": None}
+                  "stopped": None, "attempted": 0, "failed": 0,
+                  "shield": 0, "rate_limited": 0, "mode": mode,
+                  "started": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    # Kepala log diagnostik: cukup buat membedah masalah client
+    # tanpa cookie/token. File: history.log di folder EXE.
+    log(f"=== RUN MULAI versi={BOT_VERSION} mode={mode} "
+        f"akun={_RUN_CFG.get('ig_username') or '-'} ===")
+    log(f"Jeda aktif: {delays_summary()}; batas "
+        f"{MAX_TASKS_PER_HOUR} task/jam, istirahat panjang tiap "
+        f"{LONG_REST_EVERY} task")
     log(f"Kuota hari ini: {_QUOTA.summary()}")
     if _NOTIFIER.enabled:
         log("Notifikasi Telegram: aktif (bot punya pengguna).")
@@ -291,6 +366,10 @@ def begin_run(cfg):
 def notify(text):
     if _NOTIFIER is not None:
         _NOTIFIER.send(text)
+
+def stat_bump(key, n=1):
+    if _RUN_STATS is not None:
+        _RUN_STATS[key] = _RUN_STATS.get(key, 0) + n
 
 def note_done(reward=None):
     if _RUN_STATS is None:
@@ -347,6 +426,14 @@ def finish_run():
               else "tidak diketahui")
     quota = _QUOTA.summary() if _QUOTA else "-"
     log(f"Ringkasan: {stats['done']} task, reward {reward}. Kuota: {quota}")
+    log(f"=== RUN SELESAI versi={BOT_VERSION} mode={stats.get('mode')} "
+        f"mulai={stats.get('started')} dicoba={stats.get('attempted', 0)} "
+        f"selesai={stats['done']} gagal={stats.get('failed', 0)} "
+        f"shield={stats.get('shield', 0)} "
+        f"429={stats.get('rate_limited', 0)} "
+        f"berhenti={stats.get('stopped') or '-'} ===")
+    log(f"Log diagnostik tersimpan di {LOG_PATH}. Menu 5 lihat log, "
+        "menu 6 ekspor log buat dikirim ke penjual.")
     msg = (f"Bot PR.SOCIAL selesai. Task dikerjakan: {stats['done']}. "
            f"Reward: {reward}. Kuota hari ini: {quota}.")
     if stats.get("stopped"):
@@ -370,7 +457,9 @@ WARNING = ("PERINGATAN RISIKO: jeda pendek (aksi/check 20-30 dtk, "
            "mengurangi risiko, BUKAN jaminan aman. Akun pemilik bot "
            "ini sendiri kena pembatasan 23 Des 2026, dan akun client "
            "kena HTTP 429. Pakai akun cadangan, jangan akun utama, "
-           "berhenti total kalau ada spam/checkpoint/429.")
+           "spam/checkpoint = berhenti total, 429 = cooldown panjang "
+           "dan berhenti bila berulang. Ini pengurangan risiko, "
+           "bukan anti-banned.")
 
 def show_warning():
     if _console is not None:
@@ -534,12 +623,14 @@ def show_main_menu(cfg=None):
         ("2", "Jalan mode cookie", "3 task, test aman", "green"),
         ("3", "Jalan mode cookie", "tanpa batas task", "magenta"),
         ("4", "Atur jeda", delays_summary(d), "yellow"),
+        ("5", "Lihat log terakhir", "50 baris, buat cek masalah", "blue"),
+        ("6", "Ekspor log", "satu file teks buat dikirim ke penjual", "blue"),
         ("0", "Keluar", "", "red"),
     ]
     if _console is not None:
         try:
             t = _RichText()
-            t.append("\U0001f916 BOT PR.SOCIAL\n", style="bold green")
+            t.append(f"\U0001f916 BOT PR.SOCIAL {BOT_VERSION}\n", style="bold green")
             t.append("Kuota hari ini: ", style="bold cyan")
             t.append(quota + "\n")
             t.append("Jeda: ", style="bold cyan")
@@ -561,7 +652,7 @@ def show_main_menu(cfg=None):
             pass
     # Fallback ANSI / teks polos
     print()
-    print(_ansi("bold", _ansi("green", "=== \U0001f916 Bot PR.SOCIAL ===")))
+    print(_ansi("bold", _ansi("green", f"=== \U0001f916 Bot PR.SOCIAL {BOT_VERSION} ===")))
     print(_ansi("cyan", "Kuota hari ini: ") + quota)
     print(_ansi("cyan", "Jeda: ") + delays_summary(d))
     for num, name, desc, color in options:
@@ -622,6 +713,64 @@ def edit_delays_menu():
                     "PERINGATAN: jeda di bawah default 20-30/25 dtk "
                     "menaikkan risiko banned/pembatasan.")))
     return d
+
+
+def _read_log_lines(path=None, limit=None):
+    path = path or LOG_PATH
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    return lines[-limit:] if limit else lines
+
+def show_recent_log(n=50):
+    """Menu 5: 50 baris log terakhir, sudah disensor."""
+    lines = _read_log_lines(limit=n)
+    print()
+    print(_ansi("bold", _ansi("cyan",
+                f"=== Log terakhir ({len(lines)} baris) ===")))
+    if not lines:
+        print("Belum ada log. Jalankan bot dulu (menu 2/3), "
+              f"log tersimpan di {LOG_PATH}")
+        return
+    for line in lines:
+        print(redact(line))
+    print(_ansi("yellow",
+                "Mau kirim ke penjual buat dibedah? Pilih menu 6 "
+                "(Ekspor log), lalu kirim file hasilnya. "
+                "Cookie/token sudah disensor dari log."))
+
+def export_log():
+    """Menu 6: satu file teks berisi log diagnostik (history.log
+    maks 2000 baris terakhir + error.log bila ada), disensor,
+    siap dikirim client ke penjual."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = os.path.join(BASE, f"prsocial-log-{stamp}.txt")
+    lines = _read_log_lines(limit=2000)
+    err_lines = _read_log_lines(ERROR_LOG_PATH, limit=200)
+    body = [f"Log diagnostik Bot PR.SOCIAL {BOT_VERSION}",
+            f"Diekspor: {datetime.now():%Y-%m-%d %H:%M:%S}",
+            "Cookie dan token disensor otomatis. "
+            "Kirim file ini ke penjual untuk dibedah.",
+            "", "=== history.log ==="]
+    body += [redact(x) for x in lines] or ["(kosong)"]
+    if err_lines:
+        body += ["", "=== error.log ==="]
+        body += [redact(x) for x in err_lines]
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(body) + "\n")
+    except OSError as e:
+        print(_ansi("red", f"Gagal ekspor log: {e}"))
+        print("Pindahkan EXE ke folder yang bisa ditulis "
+              "(mis. Documents), lalu coba lagi.")
+        return None
+    print(_ansi("green", f"Log diekspor: {out_path}"))
+    print("Kirim file itu ke penjual. Isinya riwayat task, kode HTTP, "
+          "shield/429, dan ringkasan. Cookie/token tidak ada di dalamnya.")
+    log(f"Log diekspor ke {os.path.basename(out_path)}")
+    return out_path
 
 
 IG_COOKIE_NAMES = [
@@ -764,39 +913,196 @@ def random_android_ua():
         pass
     return random.choice(ANDROID_UAS)
 
+def client_hints(ua):
+    """Client Hints konsisten penuh dengan User-Agent: versi Chrome,
+    platform, versi Android, dan model perangkat diambil dari UA
+    yang sama. UA Chrome 120 tapi sec-ch-ua 124 = tanda bot."""
+    m = re.search(r"Chrome/(\d+(?:\.\d+)*)", ua or "")
+    if not m:
+        return {}
+    full = m.group(1)
+    v = full.split(".")[0]
+    mobile = "Mobile" in ua or "Android" in ua
+    hints = {
+        "sec-ch-ua": (f'"Chromium";v="{v}", "Google Chrome";v="{v}", '
+                      '"Not-A.Brand";v="99"'),
+        "sec-ch-ua-mobile": "?1" if mobile else "?0",
+        "sec-ch-ua-full-version-list": (
+            f'"Chromium";v="{full}", "Google Chrome";v="{full}", '
+            '"Not-A.Brand";v="99.0.0.0"'),
+    }
+    if "Android" in ua:
+        hints["sec-ch-ua-platform"] = '"Android"'
+        am = re.search(r"Android (\d+(?:\.\d+)*)", ua)
+        if am:
+            hints["sec-ch-ua-platform-version"] = f'"{am.group(1)}.0"'
+        mm = re.search(r"Android [^;]+;\s*([^)]+)\)", ua)
+        if mm:
+            hints["sec-ch-ua-model"] = f'"{mm.group(1).strip()}"'
+        hints["sec-ch-ua-arch"] = '""'
+        hints["sec-ch-ua-bitness"] = '"64"'
+    elif "Windows" in ua:
+        hints["sec-ch-ua-platform"] = '"Windows"'
+    elif "Macintosh" in ua:
+        hints["sec-ch-ua-platform"] = '"macOS"'
+    return hints
+
 def session_with(cookies, referer, ua=None):
     s = requests.Session()
     ua = ua or UA
     headers = {"User-Agent": ua, "Referer": referer,
-               "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"}
-    m = re.search(r"Chrome/(\d+)", ua)
-    if m and "Android" in ua:  # Client Hints sinkron dengan UA Android
-        v = m.group(1)
-        headers.update({
-            "sec-ch-ua": f'"Chromium";v="{v}", "Google Chrome";v="{v}", "Not-A.Brand";v="99"',
-            "sec-ch-ua-mobile": "?1",
-            "sec-ch-ua-platform": '"Android"'})
+               "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+               "Accept-Encoding": "gzip, deflate, br"}
+    headers.update(client_hints(ua))
     s.headers.update(headers)
     for k, v in cookies.items():
         s.cookies.set(k, v)
     return s
 
+def ensure_user_agent(cfg):
+    """Satu akun satu User-Agent konsisten. UA yang sudah tersimpan
+    di config dipakai terus; belum ada = buat sekali lalu simpan
+    per akun (config "user_agents"), tidak diacak ulang tiap run.
+    Ganti UA di tengah sesi akun yang sama adalah pola bot."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    acct = str(cfg.get("ig_username") or "_default")
+    per_acct = cfg.get("user_agents")
+    if isinstance(per_acct, dict) and per_acct.get(acct):
+        return per_acct[acct]
+    on_disk0 = load_config()
+    saved = (on_disk0.get("user_agents") or {}).get(acct)
+    if saved:
+        cfg.setdefault("user_agents", {})[acct] = saved
+        cfg["user_agent"] = saved
+        return saved
+    if cfg.get("user_agent"):
+        ua = cfg["user_agent"]
+    else:
+        ua = random_android_ua()
+    cfg.setdefault("user_agents", {})[acct] = ua
+    cfg["user_agent"] = ua
+    try:
+        on_disk = load_config()
+        on_disk.setdefault("user_agents", {})[acct] = ua
+        on_disk["user_agent"] = ua
+        save_config(on_disk)
+        log(f"User-Agent akun {acct} disimpan di config, "
+            "dipakai konsisten tiap run.")
+    except Exception:
+        pass  # gagal simpan bukan alasan crash; UA run ini tetap sama
+    return ua
+
 
 class Shield(Exception):
-    """Instagram memberi sinyal berhenti: feedback_required/checkpoint/block."""
+    """Instagram memberi sinyal berhenti keras:
+    feedback_required/checkpoint/challenge/action blocked/spam.
+    Ini berhenti total, bukan cooldown."""
+    def __init__(self, msg, stage=None, status=None, body=""):
+        super().__init__(msg)
+        self.stage = stage
+        self.status = status
+        self.body = (body or "")[:300]
+
+class RateLimited(Shield):
+    """HTTP 429: hormati Retry-After, cooldown panjang. Sekali =
+    istirahat lalu lanjut hati-hati; berulang = berhenti total."""
+    def __init__(self, retry_after=None, stage=None, body=""):
+        msg = "HTTP 429 rate-limit"
+        if retry_after:
+            msg += f" retry-after={retry_after} dtk"
+        super().__init__(msg, stage=stage, status=429, body=body)
+        self.retry_after = retry_after
+
+def parse_retry_after(r):
+    """Retry-After: detik atau tanggal HTTP. None bila tidak ada."""
+    raw = (r.headers.get("Retry-After") or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return int(raw)
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(raw)
+        return max(0, int(dt.timestamp() - time.time()))
+    except Exception:
+        return None
 
 
 class Instagram:
+    """Sesi IG satu akun: UA tetap, header konsisten dengan UA,
+    x-ig-www-claim dan csrftoken disinkronkan dari tiap respons,
+    urutan manusiawi (buka profil -> jeda -> aksi), request
+    seperlunya (uid di-cache, tidak polling profil)."""
+
     def __init__(self, cookies, ua=None):
-        self.s = session_with(cookies, "https://www.instagram.com/", ua)
+        self.ua = ua or UA
+        self.s = session_with(cookies, "https://www.instagram.com/",
+                              self.ua)
         self.csrf = cookies.get("csrftoken", "")
         self.user_id = cookies.get("ds_user_id", "")
+        self.www_claim = "0"
         self.last_uid = None
+        self._uid_cache = {}
+        # Diagnostik buat log: status + potongan respons terakhir.
+        self.last_status = None
+        self.last_body = ""
+        self.last_stage = None
+        self.consecutive_429 = 0
 
-    def _headers(self):
-        return {"X-CSRFToken": self.csrf, "X-IG-App-ID": "936619743392459",
-                "X-Requested-With": "XMLHttpRequest",
-                "Origin": "https://www.instagram.com"}
+    def _headers(self, referer=None, post=False):
+        h = {
+            "Accept": "*/*",
+            "X-CSRFToken": self.csrf,
+            "X-IG-App-ID": "936619743392459",
+            "X-IG-WWW-Claim": self.www_claim,
+            "X-Requested-With": "XMLHttpRequest",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+        }
+        h.update(client_hints(self.ua))
+        if referer:
+            h["Referer"] = referer
+        if post:
+            h["Origin"] = "https://www.instagram.com"
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        return h
+
+    def _sync_from_response(self, r):
+        """www-claim dan csrftoken terbaru dari respons dipakai
+        request berikutnya, seperti browser asli."""
+        claim = r.headers.get("x-ig-set-www-claim")
+        if claim:
+            self.www_claim = claim
+        for c in self.s.cookies:
+            if c.name == "csrftoken" and c.value:
+                self.csrf = c.value
+        self.last_status = r.status_code
+        self.last_body = redact((r.text or "")[:300].replace("\n", " "))
+
+    def _request(self, method, url, stage, referer=None, **kw):
+        self.last_stage = stage
+        kw.setdefault("timeout", 30)
+        kw["headers"] = self._headers(referer=referer,
+                                      post=(method == "POST"))
+        r = self.s.request(method, url, **kw)
+        self._sync_from_response(r)
+        return self._guard(r, stage)
+
+    def _guard(self, r, stage=None):
+        if r.status_code == 429:
+            self.consecutive_429 += 1
+            raise RateLimited(parse_retry_after(r), stage=stage,
+                              body=r.text[:300])
+        body = r.text[:2000]
+        for sig in ("feedback_required", "checkpoint_required",
+                    "action blocked", "challenge_required", "spam"):
+            if sig in body:
+                raise Shield(sig, stage=stage, status=r.status_code,
+                             body=r.text[:300])
+        if r.status_code == 200:
+            self.consecutive_429 = 0
+        return r
 
     def sync_cookies(self, path):
         jar = {c.name: c.value for c in self.s.cookies if c.value}
@@ -806,12 +1112,13 @@ class Instagram:
             os.chmod(path, 0o600)
 
     def check(self, username=None):
-        try:
-            self.s.get("https://www.instagram.com/", timeout=30)
-        except requests.RequestException:
-            pass
-        r = self.s.get("https://www.instagram.com/api/v1/accounts/current_user/",
-                       headers=self._headers(), timeout=30)
+        # Satu request saja. Dulu GET homepage + current_user +
+        # profil = tiga request beruntun tanpa jeda, pola bot.
+        r = self._request(
+            "GET",
+            "https://www.instagram.com/api/v1/accounts/current_user/",
+            stage="check",
+            referer="https://www.instagram.com/")
         if r.status_code == 200:
             try:
                 name = r.json().get("user", {}).get("username")
@@ -821,9 +1128,11 @@ class Instagram:
                 pass
         first = f"current_user HTTP {r.status_code}: {r.text[:120]}"
         if username:
-            r2 = self.s.get("https://www.instagram.com/api/v1/users/web_profile_info/",
-                            params={"username": username},
-                            headers=self._headers(), timeout=30)
+            r2 = self._request(
+                "GET",
+                "https://www.instagram.com/api/v1/users/web_profile_info/",
+                stage="check-profil", params={"username": username},
+                referer=f"https://www.instagram.com/{username}/")
             if r2.status_code == 200:
                 try:
                     u = r2.json()["data"]["user"]
@@ -833,43 +1142,60 @@ class Instagram:
             return f"GAGAL {first} | profil HTTP {r2.status_code}: {r2.text[:120]}"
         return f"GAGAL {first}"
 
-    def _guard(self, r):
-        if r.status_code == 429:
-            raise Shield("HTTP 429 rate-limit")
-        body = r.text[:2000]
-        for sig in ("feedback_required", "checkpoint_required",
-                    "action blocked", "challenge_required", "spam"):
-            if sig in body:
-                raise Shield(sig)
-        return r
-
     def user_id_of(self, username):
-        r = self._guard(self.s.get(
+        if username in self._uid_cache:
+            return self._uid_cache[username]
+        r = self._request(
+            "GET",
             "https://www.instagram.com/api/v1/users/web_profile_info/",
-            params={"username": username}, headers=self._headers(), timeout=30))
+            stage="buka-profil", params={"username": username},
+            referer=f"https://www.instagram.com/{username}/")
         try:
-            return r.json()["data"]["user"]["id"]
+            uid = r.json()["data"]["user"]["id"]
         except (ValueError, KeyError, TypeError):
-            raise Shield(f"profil HTTP {r.status_code}: {r.text[:120]}")
+            raise Shield(f"profil HTTP {r.status_code}: {r.text[:120]}",
+                         stage="buka-profil", status=r.status_code,
+                         body=r.text[:300])
+        self._uid_cache[username] = uid
+        return uid
 
     def follow(self, username):
+        # Urutan manusiawi: buka profil dulu, jeda acak seperti
+        # membaca profil, baru klik follow. Sesudah follow tidak
+        # ada request IG lain langsung (check pr.social menunggu
+        # jeda aksi di pemanggil).
         uid = self.user_id_of(username)
         self.last_uid = uid
-        r = self._guard(self.s.post(
+        countdown(profile_pause(), "Lihat profil sebelum follow")
+        r = self._request(
+            "POST",
             f"https://www.instagram.com/api/v1/friendships/create/{uid}/",
-            headers=self._headers(), timeout=30))
+            stage="follow",
+            referer=f"https://www.instagram.com/{username}/",
+            data={"container_module": "profile",
+                  "nav_chain": "PolarisProfileRoot:profilePage:1:via_cold_start",
+                  "user_id": str(uid)})
         return r.status_code == 200
 
-    def like(self, media_id):
-        r = self._guard(self.s.post(
+    def like(self, media_id, code=None):
+        referer = (f"https://www.instagram.com/p/{code}/" if code
+                   else "https://www.instagram.com/")
+        countdown(profile_pause(), "Lihat postingan sebelum like")
+        r = self._request(
+            "POST",
             f"https://www.instagram.com/api/v1/media/{media_id}/like/",
-            headers=self._headers(), timeout=30))
+            stage="like", referer=referer, data={})
         return r.status_code == 200
 
-    def comment(self, media_id, text):
-        r = self._guard(self.s.post(
+    def comment(self, media_id, text, code=None):
+        referer = (f"https://www.instagram.com/p/{code}/" if code
+                   else "https://www.instagram.com/")
+        countdown(profile_pause(), "Lihat postingan sebelum komentar")
+        r = self._request(
+            "POST",
             f"https://www.instagram.com/api/v1/media/{media_id}/comment/",
-            data={"comment_text": text}, headers=self._headers(), timeout=30))
+            stage="comment", referer=referer,
+            data={"comment_text": text})
         return r.status_code == 200
 
 
@@ -1137,12 +1463,15 @@ def run_setup():
     tg_chat = ""
     if tg_token:
         tg_chat = input("7. Chat ID Telegram kamu (angka, dari @userinfobot): ").strip()
-    cfg = {"api_token": token, "ig_username": username, "user_agent": ua,
+    cfg = load_config()  # pertahankan jeda/UA per akun yang tersimpan
+    cfg.update({"api_token": token, "ig_username": username, "user_agent": ua,
+           "user_agents": {**cfg.get("user_agents", {}), username: ua},
            "ig_cookie_file": "ig_cookies.txt",
            "daily_target_min": 50, "daily_target_max": 80,
            "daily_limits": dict(DEFAULT_DAILY_LIMITS),
            "telegram_bot_token": tg_token, "telegram_chat_id": tg_chat,
-           "delete_cookie_files_after_stop": False}
+           "delete_cookie_files_after_stop":
+               cfg.get("delete_cookie_files_after_stop", False)})
     with open(CFG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     os.chmod(CFG_PATH, 0o600)
@@ -1218,7 +1547,7 @@ def _cancel_task(pr, task_id):
         log(f"Cancel task {task_id} gagal: {type(e).__name__}: {e}")
 
 def run_cookie_mode(cfg, max_tasks):
-    ua = cfg.get("user_agent") or random_android_ua()
+    ua = ensure_user_agent(cfg)
     pr = session_with(load_cookies(os.path.join(BASE, "pr_cookies.txt")),
                       "https://pr.social/tasks", ua)
     ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
@@ -1226,8 +1555,9 @@ def run_cookie_mode(cfg, max_tasks):
     apply_delays(cfg)
     show_warning()
     log(f"Jeda dipakai: {delays_summary()}")
-    quota = begin_run(cfg)
+    quota = begin_run(cfg, mode="cookie")
     done, seen, attempted, seen_reset = 0, set(), 0, False
+    rate_limited_once = False
     while done < max_tasks:
         wait_hourly_limit()
         try:
@@ -1273,9 +1603,10 @@ def run_cookie_mode(cfg, max_tasks):
         task = rows[0]
         seen.add(task["id"])
         attempted += 1
+        stat_bump("attempted")
         act = task["action"]
         log(f"Task {act} reward ${task.get('reward')} id {task['id']}")
-        countdown(random.randint(*PRE_TASK_DELAY), "Jeda sebelum ambil task")
+        countdown(pre_task_delay(), "Jeda sebelum ambil task")
         body = {"social_account_id": acct["id"]} if acct else {}
         try:
             start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start",
@@ -1311,13 +1642,52 @@ def run_cookie_mode(cfg, max_tasks):
                 mid = shortcode_to_media_id(code)
                 if act == "comment":
                     text = detail.get("comment") or task.get("comment") or random.choice(COMMENTS)
-                    ok = ig.comment(mid, text)
+                    ok = ig.comment(mid, text, code=code)
                 else:
-                    ok = ig.like(mid)
+                    ok = ig.like(mid, code=code)
             else:
                 err = f"aksi tidak dikenal: {act}"
+        except RateLimited as e:
+            # 429 sekali: hormati Retry-After / cooldown panjang,
+            # lalu lanjut hati-hati. Berulang: berhenti total.
+            stat_bump("rate_limited"); stat_bump("failed")
+            log(f"RATE-LIMIT IG 429 tahap={e.stage} "
+                f"retry-after={e.retry_after} respons={e.body[:200]}")
+            show_task_panel(
+                tugas=f"Instagram {act.capitalize()}",
+                reward=task.get("reward"), link=target,
+                username=(target.rstrip("/").split("/")[-1] if target else "-"),
+                status="429 rate-limit, cooldown", eligible=False,
+                account=username or "-", wait="-",
+                action_label=f"Auto {act.capitalize()} Instagram",
+                ok=False,
+                detail_label="Following" if act == "follow" else ("Liked" if act == "like" else "Commented"),
+                detail_value=False)
+            _cancel_task(pr, task["id"])
+            if rate_limited_once or ig.consecutive_429 >= 2:
+                if _RUN_STATS is not None:
+                    _RUN_STATS["stopped"] = "429 berulang"
+                log("429 berulang. Berhenti total, jangan paksa hari ini.")
+                notify("Bot PR.SOCIAL berhenti: HTTP 429 berulang. "
+                       "Istirahatkan akun sampai besok.")
+                return
+            rate_limited_once = True
+            cool = e.retry_after or _human_delay("cooldown", 300, 600,
+                                                 long_chance=0)
+            if cool > 1800:
+                if _RUN_STATS is not None:
+                    _RUN_STATS["stopped"] = f"429 retry-after {cool} dtk"
+                log(f"Retry-After {cool} detik terlalu panjang, "
+                    "berhenti total hari ini.")
+                return
+            notify(f"Bot PR.SOCIAL kena 429, cooldown {cool} detik "
+                   "lalu lanjut hati-hati.")
+            countdown(cool, "Cooldown 429, hormati Retry-After")
+            continue
         except Shield as e:
-            log(f"SHIELD IG: {e}. Eksekusi IG: GAGAL (shield). "
+            stat_bump("shield"); stat_bump("failed")
+            log(f"SHIELD IG: {e} tahap={e.stage} HTTP {e.status} "
+                f"respons={e.body[:200]}. Eksekusi IG: GAGAL (shield). "
                 "Berhenti total, task dibatalkan.")
             if _RUN_STATS is not None:
                 _RUN_STATS["stopped"] = f"shield Instagram: {e}"
@@ -1340,8 +1710,12 @@ def run_cookie_mode(cfg, max_tasks):
             # catat sebagai GAGAL, panel, cancel, lanjut task berikutnya.
             err = f"{type(e).__name__}: {e}"
             ok = False
-        log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'}"
+        log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'} task={task['id']} "
+            f"aksi={act} HTTP {ig.last_status} tahap={ig.last_stage} "
+            f"respons={ig.last_body[:200]}"
             + (f" ({err})" if err else ""))
+        if not ok:
+            stat_bump("failed")
         if ok:
             quota.record(act)
         show_task_panel(
@@ -1471,6 +1845,10 @@ def _main_inner():
                     help="eksekusi beneran (default dry-run)")
     ap.add_argument("--demo-panel", action="store_true",
                     help="demo tampilan panel dengan data contoh (dry)")
+    ap.add_argument("--show-log", action="store_true",
+                    help="tampilkan 50 baris log terakhir")
+    ap.add_argument("--export-log", action="store_true",
+                    help="ekspor log diagnostik jadi satu file teks")
     ap.add_argument("--max-tasks", type=int, default=0,
                     help="batasi jumlah task (buat test, mis. 3)")
     args = ap.parse_args()
@@ -1489,6 +1867,12 @@ def _main_inner():
                         user_id=1234567890)
         countdown(2, "Demo hitung mundur")
         return
+    if args.show_log:
+        show_recent_log(50)
+        return
+    if args.export_log:
+        export_log()
+        return
     if os.environ.get('PRBOT_LICENSE') == '1' and not check_license():
         input("Enter untuk keluar...")
         return
@@ -1496,7 +1880,7 @@ def _main_inner():
         while True:
             show_main_menu(load_config())
             pilih = input(_ansi("bold", _ansi("cyan",
-                          "Pilih 1/2/3/4/0: "))).strip()
+                          "Pilih 1/2/3/4/5/6/0: "))).strip()
             if pilih == "1":
                 run_setup()
                 print(_ansi("green",
@@ -1510,9 +1894,15 @@ def _main_inner():
             if pilih == "4":
                 edit_delays_menu()
                 continue
+            if pilih == "5":
+                show_recent_log(50)
+                continue
+            if pilih == "6":
+                export_log()
+                continue
             if pilih in ("0", "q", "keluar"):
                 return
-            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/0."))
+            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/0."))
     if args.setup:
         run_setup()
         return
@@ -1535,7 +1925,7 @@ def _main_inner():
         return
 
     cfg = json.load(open(CFG_PATH, encoding="utf-8")) if os.path.isfile(CFG_PATH) else {}
-    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), cfg.get("user_agent") or None)
+    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ensure_user_agent(cfg))
     token = cfg.get("api_token", "")
     api = PrSocialAPI(token) if token and "GANTI" not in token else None
 
@@ -1580,7 +1970,7 @@ def _main_inner():
                 mid = shortcode_to_media_id(a["post_url"].rstrip("/").split("/")[-1])
                 log(f"Like postingan penanda {a['post_url']} ...")
                 try:
-                    log(f"Hasil like penanda: {ig.like(mid)}")
+                    log(f"Hasil like penanda: {ig.like(mid, code=a['post_url'].rstrip('/').split('/')[-1])} HTTP {ig.last_status}")
                 except Shield as e:
                     log(f"SHIELD saat confirm: {e}")
                     notify(f"Bot PR.SOCIAL berhenti saat confirm: shield ({e}).")
@@ -1591,7 +1981,8 @@ def _main_inner():
     apply_delays(cfg)
     show_warning()
     log(f"Jeda dipakai: {delays_summary()}")
-    quota = begin_run(cfg)
+    quota = begin_run(cfg, mode="api")
+    rate_limited_once = False
     target = args.max_tasks or random.randint(cfg.get("daily_target_min", 50),
                             cfg.get("daily_target_max", 80))
     done = 0
@@ -1615,6 +2006,9 @@ def _main_inner():
             for order in got.get("orders", []):
                 kind = svc["action"]
                 tgt = target_username(order.get("url", ""))
+                stat_bump("attempted")
+                log(f"Order {kind} reward ${order.get('reward')} "
+                    f"id {order.get('order_id')} target {order.get('url')}")
                 countdown(action_delay(),
                           "Jeda manusiawi sebelum aksi Instagram")
                 try:
@@ -1622,11 +2016,31 @@ def _main_inner():
                         ok = ig.follow(tgt)
                     elif kind == "like":
                         code = order.get("url", "").rstrip("/").split("/")[-1]
-                        ok = ig.like(shortcode_to_media_id(code))
+                        ok = ig.like(shortcode_to_media_id(code), code=code)
                     else:
                         ok = False
+                except RateLimited as e:
+                    stat_bump("rate_limited"); stat_bump("failed")
+                    log(f"RATE-LIMIT IG 429 tahap={e.stage} "
+                        f"retry-after={e.retry_after} respons={e.body[:200]}")
+                    if rate_limited_once or ig.consecutive_429 >= 2:
+                        if _RUN_STATS is not None:
+                            _RUN_STATS["stopped"] = "429 berulang"
+                        log("429 berulang. Berhenti total.")
+                        notify("Bot PR.SOCIAL berhenti: HTTP 429 berulang.")
+                        return
+                    rate_limited_once = True
+                    cool = e.retry_after or _human_delay("cooldown", 300, 600, long_chance=0)
+                    if cool > 1800:
+                        if _RUN_STATS is not None:
+                            _RUN_STATS["stopped"] = f"429 retry-after {cool} dtk"
+                        return
+                    countdown(cool, "Cooldown 429, hormati Retry-After")
+                    continue
                 except Shield as e:
-                    log(f"SHIELD: Instagram memberi sinyal {e}. Berhenti total.")
+                    stat_bump("shield"); stat_bump("failed")
+                    log(f"SHIELD: Instagram memberi sinyal {e} tahap={e.stage} "
+                        f"HTTP {e.status} respons={e.body[:200]}. Berhenti total.")
                     if _RUN_STATS is not None:
                         _RUN_STATS["stopped"] = f"shield Instagram: {e}"
                     notify(f"Bot PR.SOCIAL berhenti: shield Instagram ({e}). "
@@ -1641,7 +2055,8 @@ def _main_inner():
                     done += 1
                     progressed = True
                     log(f"[{done}/{target}] {kind} @{tgt} "
-                        f"+${order.get('reward')} report={res.get('settled')}")
+                        f"+${order.get('reward')} report={res.get('settled')} "
+                        f"IG HTTP {ig.last_status} respons={ig.last_body[:200]}")
                     show_task_panel(
                         tugas=f"Instagram {kind.capitalize()}",
                         reward=order.get("reward"), link=order.get("url"),
@@ -1654,6 +2069,10 @@ def _main_inner():
                         user_id=getattr(ig, "last_uid", None) if kind == "follow" else None)
                     mark_task_done(done)
                 else:
+                    stat_bump("failed")
+                    log(f"Eksekusi IG: GAGAL order={order.get('order_id')} "
+                        f"aksi={kind} HTTP {ig.last_status} "
+                        f"tahap={ig.last_stage} respons={ig.last_body[:200]}")
                     show_task_panel(
                         tugas=f"Instagram {kind.capitalize()}",
                         reward=order.get("reward"), link=order.get("url"),
