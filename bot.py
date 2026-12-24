@@ -23,7 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v14"
+BOT_VERSION = "exe-v15"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -46,7 +46,8 @@ TASK_ACTIONS = ("follow", "like", "comment")
 
 # Jeda default (detik) sesuai permintaan pemilik 24 Des 2026:
 # sebelum aksi IG dan sebelum check/report acak 20-30, antar task 25,
-# sebelum ambil task tetap pendek 5-15. Bisa diubah lewat menu 4
+# sebelum start task hanya 1-3 agar tidak kalah rebutan slot.
+# Jeda aksi/check dan antar task bisa diubah lewat menu 4
 # "Atur jeda" (tersimpan di config.json "delays").
 # PERINGATAN: jeda pendek ini MENAIKKAN risiko banned/pembatasan
 # dibanding jeda panjang sebelumnya. Jeda mengurangi risiko,
@@ -54,7 +55,9 @@ TASK_ACTIONS = ("follow", "like", "comment")
 # 23 Des 2026 walau sudah pakai jeda.
 DEFAULT_DELAYS = {"action_min": 20, "action_max": 30,
                   "between_tasks": 25}
-PRE_TASK_DELAY = (5, 15)      # jeda sebelum ambil task
+PRE_TASK_DELAY = (1, 3)       # jeda sebelum start task, anti kalah slot
+SLOTS_TAKEN_RETRY_LIMIT = 5   # coba task lain langsung sebelum jeda pendek
+SLOTS_TAKEN_PAUSE = (5, 10)   # jeda pendek sesudah SLOTS_TAKEN beruntun
 LONG_REST_EVERY = 5           # istirahat panjang tiap N task selesai
 LONG_REST = (300, 600)        # 5-10 menit
 MAX_TASKS_PER_HOUR = 15       # batas keras task selesai per jam
@@ -142,8 +145,54 @@ def between_delay():
                         long_chance=0.08, long_extra=(30, 90))
 
 def pre_task_delay():
-    return _human_delay("pre_task", *PRE_TASK_DELAY,
-                        long_chance=0.05, long_extra=(15, 45))
+    """Jeda 1-3 detik sebelum start. Sengaja tidak memakai jeda
+    panjang sesekali: task populer habis dalam hitungan detik,
+    sedangkan jeda manusiawi tetap berlaku sebelum aksi IG."""
+    return random.randint(*PRE_TASK_DELAY)
+
+def _task_number(value):
+    """Angka dari field task yang kadang datang sebagai string."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.search(r"-?\d+(?:[.,]\d+)?", str(value).replace(" ", ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", "."))
+    except ValueError:
+        return None
+
+def task_left(task):
+    """Slot tersisa task; None bila pr.social tidak mengirimnya."""
+    for key in ("left", "slots_left", "remaining", "places_left"):
+        value = _task_number((task or {}).get(key))
+        if value is not None:
+            return max(0, int(value))
+    return None
+
+def task_score(task):
+    """Skor urutan task: reward layak x peluang slot masih ada.
+
+    Faktor slot left/(left+20) menurunkan task sisa 1-3 jauh di
+    bawah task reward sedikit lebih kecil tetapi slotnya puluhan.
+    Contoh: $0.0024 sisa 2 kalah dari $0.0019 sisa 100. Left tidak
+    diketahui diberi faktor 0,35, bukan dianggap melimpah.
+    """
+    reward = _task_number((task or {}).get("reward")) or 0.0
+    left = task_left(task)
+    slot_factor = 0.35 if left is None else left / (left + 20.0)
+    # Tie-breaker sangat kecil untuk slot, tanpa mengalahkan reward.
+    return reward * slot_factor + min(left or 0, 500) * 1e-9
+
+def sort_tasks(rows):
+    """Urutkan task dari skor gabungan reward + slot tersisa."""
+    return sorted(
+        rows,
+        key=lambda x: (task_score(x), task_left(x) or -1,
+                       _task_number(x.get("reward")) or 0.0),
+        reverse=True)
 
 def profile_pause():
     """Jeda buka profil -> klik follow, seperti orang membaca
@@ -2501,6 +2550,7 @@ def run_cookie_mode(cfg, max_tasks):
     quota = begin_run(cfg, mode="cookie")
     done, seen, attempted, seen_reset = 0, set(), 0, False
     rate_limited_once = False
+    slots_taken_streak = 0
     while done < max_tasks:
         wait_hourly_limit()
         try:
@@ -2529,7 +2579,7 @@ def run_cookie_mode(cfg, max_tasks):
         fresh = [x for x in act_rows if x.get("id") not in seen]
         capped = [x for x in fresh if not quota.can(x.get("action"))]
         rows = [x for x in fresh if quota.can(x.get("action"))]
-        rows.sort(key=lambda x: -x.get("reward", 0))
+        rows = sort_tasks(rows)
         if not rows:
             log(f"Tidak ada task yang bisa diambil. Total row {len(all_rows)}, "
                 f"Instagram {len(ig_rows)}, aksi follow/like/comment "
@@ -2554,7 +2604,10 @@ def run_cookie_mode(cfg, max_tasks):
         attempted += 1
         stat_bump("attempted")
         act = task["action"]
-        log(f"Task {act} reward ${task.get('reward')} id {task['id']}")
+        left = task_left(task)
+        log(f"Task {act} reward ${task.get('reward')} "
+            f"left={left if left is not None else '-'} "
+            f"skor={task_score(task):.6f} id {task['id']}")
         countdown(pre_task_delay(), "Jeda sebelum ambil task")
         body = {"social_account_id": acct["id"]} if acct else {}
         try:
@@ -2566,10 +2619,31 @@ def run_cookie_mode(cfg, max_tasks):
             continue
         log(f"Start HTTP {start.status_code}: {start.text[:400]}")
         if start.status_code != 200:
+            start_code = ""
+            try:
+                start_code = str(start.json().get("code") or "")
+            except Exception:
+                pass
+            slots_taken = (start_code.upper() == "SLOTS_TAKEN"
+                           or "SLOTS_TAKEN" in start.text.upper()
+                           or "ALL PLACES ARE TAKEN" in start.text.upper())
+            if slots_taken:
+                slots_taken_streak += 1
+                log(f"Task {task['id']} tidak jadi diambil "
+                    f"(SLOTS_TAKEN, left={left if left is not None else '-'}, "
+                    f"beruntun {slots_taken_streak}/"
+                    f"{SLOTS_TAKEN_RETRY_LIMIT}), lanjut task berikutnya.")
+                if slots_taken_streak >= SLOTS_TAKEN_RETRY_LIMIT:
+                    slots_taken_streak = 0
+                    countdown(random.randint(*SLOTS_TAKEN_PAUSE),
+                              "SLOTS_TAKEN beruntun, jeda pendek")
+                continue
+            slots_taken_streak = 0
             log(f"Task {task['id']} tidak jadi diambil (start HTTP "
                 f"{start.status_code}), lanjut task berikutnya.")
             countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
             continue
+        slots_taken_streak = 0
         try:
             detail = start.json()
         except ValueError:
