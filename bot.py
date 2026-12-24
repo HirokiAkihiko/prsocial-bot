@@ -769,6 +769,8 @@ def _ask_cookie(step, label, keywords, known_names,
     print("   Cara paling gampang: ekspor cookie pakai Get cookies.txt")
     print("   LOCALLY, taruh file .txt-nya di folder yang sama dengan")
     print("   EXE ini, lalu di sini cukup tekan Enter.")
+    print("   Atau tarik (drag) file cookie .txt-nya ke jendela ini,")
+    print("   alamat file-nya akan masuk sendiri, lalu tekan Enter.")
     while True:
         detected = _find_cookie_files(keywords)
         raw = None
@@ -777,6 +779,7 @@ def _ask_cookie(step, label, keywords, known_names,
             for i, path in enumerate(detected, 1):
                 print(f"   File ketemu [{i}]: {os.path.basename(path)}")
             pilih = input("   Enter = pakai file [1], angka = file lain, "
+                          "drag file .txt ke sini + Enter, "
                           "ketik tempel = tempel manual"
                           + (", skip = lewati: " if allow_skip else ": ")
                           ).strip()
@@ -810,8 +813,8 @@ def _ask_cookie(step, label, keywords, known_names,
         else:
             print("   File cookie belum ketemu di folder EXE ini:")
             print(f"   {BASE}")
-            pilih = input("   Enter = tempel manual, atau ketik path "
-                          "file .txt cookie-nya"
+            pilih = input("   Drag file .txt cookie ke jendela ini lalu "
+                          "Enter, atau Enter saja = tempel manual"
                           + (", skip = lewati: " if allow_skip else ": ")
                           ).strip()
             low = pilih.lower()
@@ -827,6 +830,19 @@ def _ask_cookie(step, label, keywords, known_names,
             else:
                 print(f"   File tidak ketemu: {pilih}")
                 print("   Taruh file .txt-nya di folder EXE, atau tempel.")
+                continue
+        drag_path = (raw or "").strip().strip('"').strip("'")
+        if (drag_path.lower().endswith(".txt")
+                and "\n" not in drag_path
+                and os.path.isfile(drag_path)):
+            try:
+                with open(drag_path, encoding="utf-8",
+                          errors="replace") as f:
+                    raw = f.read()
+                from_file = True
+                print(f"   Membaca {os.path.basename(drag_path)} ...")
+            except OSError as e:
+                print(f"   Gagal baca file itu: {e}")
                 continue
         jar = parse_cookie_text(raw, known_names)
         if required and required not in jar:
@@ -847,7 +863,9 @@ def run_setup():
     print("Isi satu per satu, tekan Enter tiap selesai.")
     print("Cookie paling gampang lewat file: ekspor pakai Get cookies.txt")
     print("LOCALLY, taruh file .txt-nya di folder yang sama dengan EXE,")
-    print("buka EXE, pilih setup, lalu Enter saat file-nya ditawarkan.\n")
+    print("buka EXE, pilih setup, lalu Enter saat file-nya ditawarkan.")
+    print("Atau tarik (drag) file cookie .txt ke jendela CMD ini saat")
+    print("ditanya cookie, lalu tekan Enter.\n")
     token = getpass.getpass("1. API key pr.social (Enter kalau pakai mode cookie saja): ").strip()
     username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
     ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
