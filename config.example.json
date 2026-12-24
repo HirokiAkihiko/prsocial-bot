@@ -11,5 +11,10 @@
  },
  "telegram_bot_token": "",
  "telegram_chat_id": "",
- "delete_cookie_files_after_stop": false
+ "delete_cookie_files_after_stop": false,
+ "delays": {
+  "action_min": 20,
+  "action_max": 30,
+  "between_tasks": 25
+ }
 }
