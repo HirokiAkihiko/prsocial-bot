@@ -6,7 +6,7 @@ dan instagram.com. Log diagnostik (tanpa cookie/token) terkirim ke
 server penjual tiap run selesai, bisa dimatikan di menu 7. Mode default DRY-RUN (tidak eksekusi apa pun).
 Jalankan beneran: python bot.py --live
 """
-import argparse, getpass, json, os, random, re, sys, time, traceback
+import argparse, getpass, html as _html, json, os, random, re, sys, time, traceback
 from datetime import datetime
 
 try:
@@ -23,7 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v15"
+BOT_VERSION = "exe-v16"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -193,6 +193,287 @@ def sort_tasks(rows):
         key=lambda x: (task_score(x), task_left(x) or -1,
                        _task_number(x.get("reward")) or 0.0),
         reverse=True)
+
+
+# ---------- Parsing task pr.social (tahan perubahan bentuk data) ----------
+# Bentuk terbukti 23-24 Des 2026: halaman /tasks memuat JSON di
+# <script id="cab-data">, page.accounts + page.list.rows, row berisi
+# id/platform/action/target/reward/left/level. Helper di bawah tidak
+# mengasumsikan tipe persis: angka bisa string, list bisa list/dict,
+# field bisa berganti nama dekat, target bisa URL/@username/kode.
+_ACTION_ALIASES = {"follow": "follow", "subscribe": "follow",
+                   "follower": "follow", "like": "like",
+                   "comment": "comment",
+                   "comment_custom": "comment_custom"}
+_IG_RESERVED = {"p", "reel", "reels", "explore", "accounts",
+                "stories", "tv", "direct", "about", "developer"}
+
+def task_action(task):
+    raw = ""
+    if isinstance(task, dict):
+        raw = str(task.get("action") or task.get("type")
+                  or task.get("kind") or "")
+    raw = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    return _ACTION_ALIASES.get(raw, raw)
+
+def task_platform(task):
+    raw = ""
+    if isinstance(task, dict):
+        raw = str(task.get("platform") or task.get("network")
+                  or task.get("social") or "")
+    raw = raw.strip().lower()
+    return "instagram" if raw in ("instagram", "ig", "insta") else raw
+
+def task_id_of(task):
+    if not isinstance(task, dict):
+        return None
+    for k in ("id", "order_id", "task_id"):
+        v = task.get(k)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+    return None
+
+def normalize_task_row(row):
+    """Row mentah -> dict ternormalisasi, atau None bila bukan task."""
+    if not isinstance(row, dict):
+        return None
+    tid = task_id_of(row)
+    if tid is None:
+        return None
+    t = dict(row)
+    t["id"] = tid
+    t["action"] = task_action(row)
+    t["platform"] = task_platform(row)
+    reward = _task_number(row.get("reward"))
+    if reward is not None:
+        t["reward"] = reward
+    return t
+
+def parse_cab_data(text):
+    """JSON cab-data dari HTML /tasks. raw_decode membaca satu objek
+    JSON utuh, tidak berhenti di '}</script>' pertama seperti regex
+    non-greedy lama (rapuh bila string di dalam JSON memuat pola itu,
+    urutan atribut berubah, atau kutip tunggal)."""
+    if not text:
+        return None
+    for src in (text, _html.unescape(text)):
+        m = re.search(r"id\s*=\s*[\"']cab-data[\"']", src)
+        starts = []
+        if m:
+            brace = src.find("{", m.end())
+            if brace >= 0:
+                starts.append(brace)
+        for brace in starts:
+            try:
+                data, _ = json.JSONDecoder().raw_decode(src[brace:])
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
+
+def _rows_from(obj, depth=0):
+    if depth > 3 or obj is None:
+        return []
+    if isinstance(obj, list):
+        return [x for x in obj if isinstance(x, dict)]
+    if isinstance(obj, dict):
+        for k in ("rows", "tasks", "items", "data", "list"):
+            if k in obj:
+                rows = _rows_from(obj[k], depth + 1)
+                if rows:
+                    return rows
+    return []
+
+def extract_task_page(data):
+    """(page, accounts, rows_mentah, pagination) dari cab-data.
+    page.list boleh dict{rows:[...]} (terbukti) atau list langsung;
+    accounts boleh di page.accounts/social_accounts."""
+    page = {}
+    if isinstance(data, dict):
+        page = data.get("page") if isinstance(data.get("page"), dict) else data
+    accounts = []
+    for k in ("accounts", "social_accounts", "socials"):
+        v = page.get(k)
+        if isinstance(v, list):
+            accounts = [a for a in v if isinstance(a, dict)]
+            break
+    lst = page.get("list")
+    rows = _rows_from(lst) or _rows_from(page.get("tasks")) \
+        or _rows_from(page.get("items"))
+    pagination = {}
+    for src in (page, lst if isinstance(lst, dict) else {}):
+        if isinstance(src, dict):
+            for k in ("pagination", "meta", "pager"):
+                if isinstance(src.get(k), dict):
+                    pagination.update(src[k])
+            for k in ("current_page", "page", "last_page", "total_pages",
+                      "has_more", "next_page_url", "next", "cursor",
+                      "next_cursor", "total"):
+                if k in src and k not in pagination:
+                    pagination[k] = src[k]
+    return page, accounts, rows, pagination
+
+def pagination_next(pagination, fetched_pages):
+    """URL halaman berikutnya atau None. Hanya mengikuti petunjuk
+    eksplisit server (next_page_url/has_more/total_pages), maksimal
+    3 halaman, dan hanya path pr.social."""
+    if fetched_pages >= 3 or not pagination:
+        return None
+    nxt = pagination.get("next_page_url") or pagination.get("next")
+    if isinstance(nxt, str) and nxt.strip():
+        nxt = nxt.strip()
+        if nxt.startswith("https://pr.social/"):
+            return nxt
+        if nxt.startswith("/"):
+            return "https://pr.social" + nxt
+        return None
+    cur = _task_number(pagination.get("current_page")
+                       or pagination.get("page")) or fetched_pages
+    total = _task_number(pagination.get("total_pages")
+                         or pagination.get("last_page"))
+    has_more = pagination.get("has_more")
+    if (total and cur < total) or has_more is True:
+        return f"https://pr.social/tasks?page={int(cur) + 1}"
+    return None
+
+def pick_social_account(accounts, ig_username):
+    """Akun sosial IG yang cocok dengan username config; akun pertama
+    saja bisa salah bila pr.social menautkan >1 akun Instagram.
+    Kembalikan (akun, cocok_persis)."""
+    ig = [a for a in accounts
+          if task_platform(a) == "instagram" or not task_platform(a)]
+    want = str(ig_username or "").strip().lstrip("@").lower()
+    if want:
+        for a in ig:
+            for k in ("username", "login", "name", "title", "account"):
+                v = str(a.get(k) or "").strip().lstrip("@").lower()
+                if v == want:
+                    return a, True
+    return (ig[0], False) if ig else (None, False)
+
+def _find_field(obj, keys, depth=0):
+    if depth > 4:
+        return None
+    if isinstance(obj, dict):
+        for k in keys:
+            v = obj.get(k)
+            if v is not None and str(v).strip() != "":
+                return v
+        for v in obj.values():
+            found = _find_field(v, keys, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj[:10]:
+            found = _find_field(v, keys, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+def response_code(detail, text=""):
+    """Kode error dari respons start/check berbagai bentuk."""
+    if isinstance(detail, dict):
+        for k in ("code", "error_code", "error", "status", "message"):
+            v = _find_field(detail, (k,))
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            if isinstance(v, dict) and v.get("code"):
+                return str(v["code"])
+    return ""
+
+def classify_start_failure(status, detail, text=""):
+    """Kelas kegagalan start: slots/no_comments/gone/auth/rate/other.
+    SLOTS_TAKEN + NO_COMMENTS terbukti live; gone = task kedaluwarsa/
+    sudah dikerjakan; auth = cookie pr.social mati (berhenti, jangan
+    membakar task lain); rate = 429 pr.social."""
+    code = response_code(detail, text).upper()
+    blob = (code + " " + str(text or "")[:500]).upper()
+    if "SLOTS_TAKEN" in blob or "ALL PLACES ARE TAKEN" in blob \
+            or "NO_SLOTS" in blob or "PLACES ARE TAKEN" in blob:
+        return "slots"
+    if "NO_COMMENTS" in blob or "NO COMMENT" in blob:
+        return "no_comments"
+    if status in (401, 403) or "UNAUTHORIZED" in blob \
+            or "UNAUTHENTICATED" in blob:
+        return "auth"
+    if status == 429 or "RATE_LIMIT" in blob or "TOO_MANY" in blob:
+        return "rate"
+    if status in (404, 410) or "EXPIRED" in blob or "NOT_FOUND" in blob \
+            or "ALREADY" in blob or "TASK_GONE" in blob \
+            or "NOT_AVAILABLE" in blob:
+        return "gone"
+    return "other"
+
+def start_looks_failed(detail):
+    """Start HTTP 200 tapi badan respons menyatakan gagal."""
+    if not isinstance(detail, dict) or not detail:
+        return False
+    for k in ("success", "ok"):
+        if detail.get(k) is False:
+            return True
+    code = response_code(detail).upper()
+    return any(x in code for x in
+               ("SLOTS_TAKEN", "NO_COMMENTS", "ERROR", "FAILED",
+                "EXPIRED", "NOT_FOUND", "ALREADY"))
+
+def normalize_target(raw, act):
+    """Target mentah -> (url, username_atau_shortcode) tervalidasi,
+    atau (None, None). Menerima URL IG, @username, username polos,
+    shortcode polos. Follow menolak URL postingan/reserved; like/
+    comment menolak URL profil."""
+    if raw is None:
+        return None, None
+    s = str(raw).strip().strip("\"'<>").replace("\\/", "/")
+    s = s.rstrip(".,;)")
+    if not s:
+        return None, None
+    if act == "follow":
+        m = re.search(r"instagram\.com/([A-Za-z0-9._]+)", s)
+        name = m.group(1) if m else s.lstrip("@").split("/")[0].split("?")[0]
+        if name.lower() in _IG_RESERVED or not re.fullmatch(
+                r"[A-Za-z0-9._]{1,30}", name or ""):
+            return None, None
+        return f"https://www.instagram.com/{name}/", name
+    m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", s)
+    code = m.group(1) if m else None
+    if code is None and re.fullmatch(r"[A-Za-z0-9_-]{5,30}", s):
+        code = s
+    if not code:
+        return None, None
+    return f"https://www.instagram.com/p/{code}/", code
+
+def extract_target(detail, task, act):
+    """Target dari respons start dulu, baru row task, baru URL IG
+    pertama yang valid untuk aksi ini. URL acak di blob (profil
+    sendiri/bantuan) tidak lagi asal diambil."""
+    keys = ("target", "target_url", "url", "link", "username",
+            "account", "post_url", "media_url")
+    for src in (detail, task):
+        for k in keys:
+            v = _find_field(src, (k,)) if isinstance(src, (dict, list)) else None
+            url, name = normalize_target(v, act)
+            if url:
+                return url, name
+    for src in (detail, task):
+        try:
+            blob = json.dumps(src)
+        except (TypeError, ValueError):
+            continue
+        for cand in re.findall(
+                r"https?://(?:www\.)?instagram\.com/[^\"\s]+", blob):
+            url, name = normalize_target(cand, act)
+            if url:
+                return url, name
+    return None, None
+
+def extract_comment_text(detail, task):
+    for src in (detail, task):
+        v = _find_field(src, ("comment_text", "text_to_comment",
+                              "comment")) if isinstance(src, dict) else None
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return random.choice(COMMENTS)
 
 def profile_pause():
     """Jeda buka profil -> klik follow, seperti orang membaca
@@ -2149,12 +2430,28 @@ class PrSocialAPI:
             self.s.headers.update({"User-Agent": ua or UA})
 
     def _call(self, method, path, **kw):
+        # params pemanggil digabung, bukan bentrok keyword (bug lama:
+        # confirm_state selalu TypeError karena params dobel).
+        params = {"api_token": self.token}
+        params.update(kw.pop("params", None) or {})
         r = self.s.request(method, self.BASE + path,
-                           params={"api_token": self.token}, timeout=30, **kw)
-        data = r.json()
+                           params=params, timeout=30, **kw)
+        try:
+            data = r.json()
+        except ValueError:
+            raise RuntimeError(
+                f"{path}: HTTP {r.status_code} respons bukan JSON: "
+                f"{r.text[:200]}")
         if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(f"{path}: {data['error']} retry_after={data.get('retry_after')}")
-        return data
+            err = data["error"]
+            if isinstance(err, dict):
+                err = err.get("code") or err.get("message") or err
+            raise RuntimeError(
+                f"{path}: {err} retry_after={data.get('retry_after')}")
+        if r.status_code >= 400:
+            raise RuntimeError(f"{path}: HTTP {r.status_code} "
+                               f"{str(data)[:200]}")
+        return data if isinstance(data, dict) else {"data": data}
 
     def services(self):
         return self._call("GET", "/services").get("services", [])
@@ -2179,8 +2476,10 @@ class PrSocialAPI:
 
 def shortcode_to_media_id(code):
     alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    if not code or any(c not in alpha for c in str(code)):
+        raise ValueError(f"shortcode tidak valid: {code!r}")
     mid = 0
-    for c in code:
+    for c in str(code):
         mid = mid * 64 + alpha.index(c)
     return mid
 
@@ -2548,57 +2847,127 @@ def run_cookie_mode(cfg, max_tasks):
     show_warning()
     log(f"Jeda dipakai: {delays_summary()}")
     quota = begin_run(cfg, mode="cookie")
-    done, seen, attempted, seen_reset = 0, set(), 0, False
+    done, seen, attempted = 0, set(), 0
+    seen_reset_at_done = -1
+    empty_reloads = 0
     rate_limited_once = False
-    slots_taken_streak = 0
+    skip_streak = 0
+    acct_logged = False
     while done < max_tasks:
         wait_hourly_limit()
-        try:
-            r = pr.get("https://pr.social/tasks", timeout=30)
-        except Exception as e:
-            log(f"Gagal ambil daftar task: {type(e).__name__}: {e}")
-            return
-        m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
-        if not m:
-            log(f"Gagal ambil daftar task, status {r.status_code}")
-            return
-        try:
-            page = json.loads(m.group(1)).get("page", {})
-        except ValueError as e:
-            log(f"Data task tidak terbaca: {e}")
-            return
-        acct = next((a for a in page.get("accounts", [])
-                     if a.get("platform") == "instagram"), None)
-        all_rows = page.get("list", {}).get("rows", []) or []
-        ig_rows = [x for x in all_rows if x.get("platform") == "instagram"]
+        # --- Ambil daftar task (halaman 1 + pagination bila server
+        # menyatakan ada halaman berikutnya, maks 3 halaman) ---
+        page, accounts, raw_rows, pagination = {}, [], [], {}
+        url = "https://pr.social/tasks"
+        fetched = 0
+        merged_ids = set()
+        while url:
+            try:
+                r = pr.get(url, timeout=30)
+            except Exception as e:
+                log(f"Gagal ambil daftar task: {type(e).__name__}: {e}")
+                return
+            fetched += 1
+            if r.status_code in (401, 403):
+                log(f"Halaman task HTTP {r.status_code}: cookie "
+                    "pr.social kemungkinan kedaluwarsa. Berhenti, "
+                    "login ulang dan ekspor cookie baru.")
+                if _RUN_STATS is not None:
+                    _RUN_STATS["stopped"] = "cookie pr.social kedaluwarsa"
+                return
+            data = parse_cab_data(r.text)
+            if data is None:
+                loginish = ("login" in r.text.lower()[:4000]
+                            or "/login" in str(getattr(r, "url", "")))
+                log(f"Gagal ambil daftar task, status {r.status_code}"
+                    + (" (terlihat halaman login, cookie pr.social "
+                       "kedaluwarsa)" if loginish else
+                       " (cab-data tidak ketemu)"))
+                if _RUN_STATS is not None:
+                    _RUN_STATS["stopped"] = "daftar task tidak terbaca"
+                return
+            pg, accts, rows_pg, pag = extract_task_page(data)
+            if fetched == 1:
+                page, accounts = pg, accts
+            pagination = pag
+            new_here = 0
+            for row in rows_pg:
+                t = normalize_task_row(row)
+                if t and t["id"] not in merged_ids:
+                    merged_ids.add(t["id"])
+                    raw_rows.append(t)
+                    new_here += 1
+            nxt = pagination_next(pagination, fetched)
+            if nxt and new_here == 0:
+                log("Pagination: halaman berikutnya tidak memberi "
+                    "task baru, berhenti mengambil halaman.")
+                break
+            if nxt:
+                log(f"Pagination task: ambil halaman {fetched + 1} "
+                    f"({len(raw_rows)} task terkumpul).")
+            url = nxt
+        acct, acct_exact = pick_social_account(accounts, username)
+        if not acct_logged:
+            acct_logged = True
+            if acct:
+                log(f"Akun sosial pr.social dipakai: id={acct.get('id')} "
+                    f"username={acct.get('username') or acct.get('login') or '-'} "
+                    f"({'cocok config' if acct_exact else 'akun IG pertama, tidak ada yang cocok persis'})")
+            else:
+                log("Akun sosial Instagram tidak ketemu di halaman "
+                    "task; start dikirim tanpa social_account_id.")
+        active = page.get("active") if isinstance(page, dict) else None
+        active_ids = set()
+        if isinstance(active, dict):
+            aid = task_id_of(active) or _find_field(active, ("task_id", "order_id"))
+            if aid:
+                active_ids.add(str(aid))
+        elif isinstance(active, list):
+            for a in active:
+                aid = task_id_of(a)
+                if aid:
+                    active_ids.add(aid)
+        if active_ids:
+            log(f"Task aktif dari sesi sebelumnya terdeteksi: "
+                f"{sorted(active_ids)} (dilewati, tidak diambil ulang).")
+        all_rows = raw_rows
+        ig_rows = [x for x in all_rows if x["platform"] == "instagram"]
         enabled = enabled_task_actions(cfg)
-        all_act_rows = [x for x in ig_rows
-                        if x.get("action") in TASK_ACTIONS]
-        act_rows = [x for x in all_act_rows
-                    if x.get("action") in enabled]
-        fresh = [x for x in act_rows if x.get("id") not in seen]
-        capped = [x for x in fresh if not quota.can(x.get("action"))]
-        rows = [x for x in fresh if quota.can(x.get("action"))]
-        rows = sort_tasks(rows)
+        by_action = {}
+        for x in ig_rows:
+            by_action[x["action"]] = by_action.get(x["action"], 0) + 1
+        all_act_rows = [x for x in ig_rows if x["action"] in TASK_ACTIONS]
+        act_rows = [x for x in all_act_rows if x["action"] in enabled
+                    and x["id"] not in active_ids]
+        fresh = [x for x in act_rows if x["id"] not in seen]
+        capped = [x for x in fresh if not quota.can(x["action"])]
+        rows = sort_tasks([x for x in fresh if quota.can(x["action"])])
         if not rows:
             log(f"Tidak ada task yang bisa diambil. Total row {len(all_rows)}, "
-                f"Instagram {len(ig_rows)}, aksi follow/like/comment "
-                f"{len(all_act_rows)}, aktif {','.join(enabled) or '-'} "
-                f"{len(act_rows)}, jenis mati tersaring "
-                f"{len(all_act_rows) - len(act_rows)}, "
+                f"Instagram {len(ig_rows)}, per aksi {by_action}, "
+                f"aktif {','.join(enabled) or '-'} {len(act_rows)}, "
                 f"tersaring seen {len(act_rows) - len(fresh)}, "
-                f"mentok kuota harian {len(capped)}. "
+                f"mentok kuota harian {len(capped)}, "
+                f"halaman diambil {fetched}. "
                 f"Task dicoba run ini: {attempted}, selesai: {done}. "
                 f"Kuota: {quota.summary()}")
-            # Halaman task berganti isi: bila semua tersaring seen,
-            # reset sekali dan ambil ulang sebelum menyerah.
-            if act_rows and not fresh and not seen_reset:
-                seen_reset = True
+            # Semua tersaring seen: reset sekali per kemajuan done,
+            # karena halaman task berganti isi sesudah dimuat ulang.
+            if act_rows and not fresh and seen_reset_at_done != done:
+                seen_reset_at_done = done
                 seen.clear()
-                log("Semua task tersaring seen, seen direset, ambil ulang sekali...")
+                log("Semua task tersaring seen, seen direset, ambil ulang...")
                 countdown(between_delay(), "Jeda sebelum ambil ulang")
                 continue
+            # Daftar kosong total bisa sesaat (task baru muncul):
+            # muat ulang sekali sebelum menyerah.
+            if not all_rows and empty_reloads < 1:
+                empty_reloads += 1
+                log("Daftar task kosong, muat ulang sekali...")
+                countdown(between_delay(), "Jeda sebelum muat ulang")
+                continue
             return
+        empty_reloads = 0
         task = rows[0]
         seen.add(task["id"])
         attempted += 1
@@ -2607,9 +2976,10 @@ def run_cookie_mode(cfg, max_tasks):
         left = task_left(task)
         log(f"Task {act} reward ${task.get('reward')} "
             f"left={left if left is not None else '-'} "
+            f"level={task.get('level', '-')} "
             f"skor={task_score(task):.6f} id {task['id']}")
         countdown(pre_task_delay(), "Jeda sebelum ambil task")
-        body = {"social_account_id": acct["id"]} if acct else {}
+        body = {"social_account_id": acct["id"]} if acct and acct.get("id") else {}
         try:
             start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start",
                             json=body, timeout=30)
@@ -2618,39 +2988,54 @@ def run_cookie_mode(cfg, max_tasks):
             countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
             continue
         log(f"Start HTTP {start.status_code}: {start.text[:400]}")
-        if start.status_code != 200:
-            start_code = ""
-            try:
-                start_code = str(start.json().get("code") or "")
-            except Exception:
-                pass
-            slots_taken = (start_code.upper() == "SLOTS_TAKEN"
-                           or "SLOTS_TAKEN" in start.text.upper()
-                           or "ALL PLACES ARE TAKEN" in start.text.upper())
-            if slots_taken:
-                slots_taken_streak += 1
-                log(f"Task {task['id']} tidak jadi diambil "
-                    f"(SLOTS_TAKEN, left={left if left is not None else '-'}, "
-                    f"beruntun {slots_taken_streak}/"
-                    f"{SLOTS_TAKEN_RETRY_LIMIT}), lanjut task berikutnya.")
-                if slots_taken_streak >= SLOTS_TAKEN_RETRY_LIMIT:
-                    slots_taken_streak = 0
-                    countdown(random.randint(*SLOTS_TAKEN_PAUSE),
-                              "SLOTS_TAKEN beruntun, jeda pendek")
-                continue
-            slots_taken_streak = 0
-            log(f"Task {task['id']} tidak jadi diambil (start HTTP "
-                f"{start.status_code}), lanjut task berikutnya.")
-            countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
-            continue
-        slots_taken_streak = 0
         try:
             detail = start.json()
+            if not isinstance(detail, dict):
+                detail = {"data": detail}
         except ValueError:
             detail = {}
-        blob = json.dumps(detail) + json.dumps(task)
-        urls = re.findall(r'https?://(?:www\.)?instagram\.com/[^"\s]+', blob)
-        target = task.get("target") or (urls[0] if urls else "")
+        if start.status_code != 200 or start_looks_failed(detail):
+            kind = classify_start_failure(start.status_code, detail,
+                                          start.text)
+            code = response_code(detail, start.text) or f"HTTP {start.status_code}"
+            if kind == "auth":
+                log(f"Start ditolak auth ({code}): cookie pr.social "
+                    "kedaluwarsa. Berhenti total.")
+                if _RUN_STATS is not None:
+                    _RUN_STATS["stopped"] = "cookie pr.social kedaluwarsa"
+                return
+            if kind == "rate":
+                log(f"pr.social membatasi start ({code}). Berhenti "
+                    "total run ini, coba lagi nanti.")
+                if _RUN_STATS is not None:
+                    _RUN_STATS["stopped"] = "pr.social rate-limit start"
+                return
+            if kind in ("slots", "no_comments", "gone"):
+                skip_streak += 1
+                log(f"Task {task['id']} dilewati ({code}, kelas={kind}, "
+                    f"left={left if left is not None else '-'}, "
+                    f"beruntun {skip_streak}/{SLOTS_TAKEN_RETRY_LIMIT}), "
+                    "lanjut task berikutnya.")
+                if skip_streak >= SLOTS_TAKEN_RETRY_LIMIT:
+                    skip_streak = 0
+                    countdown(random.randint(*SLOTS_TAKEN_PAUSE),
+                              "Task rebutan/kosong beruntun, jeda pendek")
+                continue
+            skip_streak = 0
+            log(f"Task {task['id']} tidak jadi diambil ({code}), "
+                "lanjut task berikutnya.")
+            countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
+            continue
+        skip_streak = 0
+        target, target_name = extract_target(detail, task, act)
+        if not target:
+            # Start berhasil tapi target tidak valid: jangan buang
+            # aksi IG ke sasaran kosong/salah, batalkan task-nya.
+            log(f"Target task {task['id']} tidak valid/kosong "
+                f"(aksi={act}), task dibatalkan tanpa aksi IG.")
+            stat_bump("failed")
+            _cancel_task(pr, task["id"])
+            continue
         log(f"Target: {target}")
         countdown(action_delay(),
                   "Jeda manusiawi sebelum aksi Instagram")
@@ -2658,28 +3043,24 @@ def run_cookie_mode(cfg, max_tasks):
         log(f"Mengeksekusi IG {act} ke {target} ...")
         try:
             if act == "follow":
-                name = target.rstrip("/").split("/")[-1].lstrip("@")
-                ok = ig.follow(name)
+                ok = ig.follow(target_name)
             elif act in ("like", "comment"):
-                code = target.rstrip("/").split("/")[-1]
-                mid = shortcode_to_media_id(code)
+                mid = shortcode_to_media_id(target_name)
                 if act == "comment":
-                    text = detail.get("comment") or task.get("comment") or random.choice(COMMENTS)
-                    ok = ig.comment(mid, text, code=code)
+                    ok = ig.comment(mid, extract_comment_text(detail, task),
+                                    code=target_name)
                 else:
-                    ok = ig.like(mid, code=code)
+                    ok = ig.like(mid, code=target_name)
             else:
                 err = f"aksi tidak dikenal: {act}"
         except RateLimited as e:
-            # 429 sekali: hormati Retry-After / cooldown panjang,
-            # lalu lanjut hati-hati. Berulang: berhenti total.
             stat_bump("rate_limited"); stat_bump("failed")
             log(f"RATE-LIMIT IG 429 tahap={e.stage} "
                 f"retry-after={e.retry_after} respons={e.body[:200]}")
             show_task_panel(
                 tugas=f"Instagram {act.capitalize()}",
                 reward=task.get("reward"), link=target,
-                username=(target.rstrip("/").split("/")[-1] if target else "-"),
+                username=target_name if act == "follow" else target_name,
                 status="429 rate-limit, cooldown", eligible=False,
                 account=username or "-", wait="-",
                 action_label=f"Auto {act.capitalize()} Instagram",
@@ -2719,7 +3100,7 @@ def run_cookie_mode(cfg, max_tasks):
             show_task_panel(
                 tugas=f"Instagram {act.capitalize()}",
                 reward=task.get("reward"), link=target,
-                username=(target.rstrip("/").split("/")[-1] if target else "-"),
+                username=target_name,
                 status=f"shield: {e}", eligible=False,
                 account=username or "-", wait="-",
                 action_label=f"Auto {act.capitalize()} Instagram",
@@ -2729,8 +3110,6 @@ def run_cookie_mode(cfg, max_tasks):
             _cancel_task(pr, task["id"])
             return
         except Exception as e:
-            # Error jaringan/parse IG tidak boleh membunuh run diam-diam:
-            # catat sebagai GAGAL, panel, cancel, lanjut task berikutnya.
             err = f"{type(e).__name__}: {e}"
             ok = False
         log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'} task={task['id']} "
@@ -2744,7 +3123,7 @@ def run_cookie_mode(cfg, max_tasks):
         show_task_panel(
             tugas=f"Instagram {act.capitalize()}",
             reward=task.get("reward"), link=target,
-            username=(target.rstrip("/").split("/")[-1] if target else "-"),
+            username=target_name,
             status="queued" if ok else "gagal",
             eligible=bool(ok), account=username or "-",
             wait="60 menit" if ok else "-",
@@ -2759,13 +3138,27 @@ def run_cookie_mode(cfg, max_tasks):
                       "Jeda antar task")
             continue
         countdown(action_delay(), "Tunggu sebelum check")
-        try:
-            check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check",
-                            json={}, timeout=30)
-            log(f"Check HTTP {check.status_code}: {check.text[:400]}")
-        except Exception as e:
-            log(f"Check task {task['id']} GAGAL: {type(e).__name__}: {e}. "
-                "Aksi IG sudah OK, task dihitung selesai lokal.")
+        # api-check: ulangi sekali bila jaringan/5xx, karena aksi IG
+        # sudah dilakukan dan status peninjauan 60 menit bergantung
+        # pada check ini. Hasil check dicatat apa adanya.
+        for attempt in (1, 2):
+            try:
+                check = pr.post(
+                    f"https://pr.social/api/tasks/{task['id']}/api-check",
+                    json={}, timeout=30)
+                log(f"Check HTTP {check.status_code}: {check.text[:400]}")
+                if check.status_code >= 500 and attempt == 1:
+                    countdown(random.randint(10, 20),
+                              "Check 5xx, ulangi sekali")
+                    continue
+                break
+            except Exception as e:
+                log(f"Check task {task['id']} GAGAL percobaan {attempt}: "
+                    f"{type(e).__name__}: {e}. Aksi IG sudah OK, task "
+                    "dihitung selesai lokal.")
+                if attempt == 1:
+                    countdown(random.randint(10, 20),
+                              "Check gagal, ulangi sekali")
         done += 1
         note_done(task.get("reward"))
         mark_task_done(done)
@@ -2775,6 +3168,7 @@ def run_cookie_mode(cfg, max_tasks):
             countdown(between_delay(),
                       "Jeda antar task")
     log(f"Mode cookie selesai. Task dikerjakan: {done}")
+
 
 LICENSE_SECRET = "ganti-secret-ini-sebelum-jual"
 LICENSE_FILE = os.path.join(BASE, "license.txt")
@@ -3003,12 +3397,21 @@ def _main_inner():
             log(f"Akun aktif: {cfg.get('_account_label')}; "
                 f"pilihan task: {task_types_summary(cfg)} "
                 "(comment tidak tersedia lewat API resmi)")
-            svcs = [s for s in api.services()
-                    if s.get("platform") == "instagram"
-                    and s.get("action") in enabled
-                    and s.get("action") in ("follow", "like")
-                    and s.get("available", 0) > 0]
-            svcs.sort(key=lambda s: s.get("reward", 0), reverse=True)
+            svcs = []
+            for s in api.services():
+                if not isinstance(s, dict):
+                    continue
+                act_s = task_action(s)
+                avail = _task_number(s.get("available")) or 0
+                if (task_platform(s) == "instagram"
+                        and act_s in enabled
+                        and act_s in ("follow", "like")
+                        and avail > 0 and s.get("service_id") is not None):
+                    svcs.append({**s, "action": act_s,
+                                 "available": avail,
+                                 "reward": _task_number(s.get("reward")) or 0})
+            svcs.sort(key=lambda s: (s["reward"], s["available"]),
+                      reverse=True)
             for s in svcs[:5]:
                 log(f"Service {s['service_id']} {s['action']} "
                     f"${s.get('reward')} tersedia {s.get('available')}")
@@ -3052,9 +3455,12 @@ def _main_inner():
     log(f"Jeda dipakai: {delays_summary()}")
     quota = begin_run(cfg, mode="api")
     rate_limited_once = False
-    target = args.max_tasks or random.randint(cfg.get("daily_target_min", 50),
-                            cfg.get("daily_target_max", 80))
+    _tmin = _clamp_delay(cfg.get("daily_target_min", 50), 50)
+    _tmax = max(_tmin, _clamp_delay(cfg.get("daily_target_max", 80), 80))
+    target = args.max_tasks or random.randint(_tmin, _tmax)
     done = 0
+    seen_orders = set()
+    empty_streak = 0
     log(f"Target hari ini: {target} task")
     while done < target:
         wait_hourly_limit()
@@ -3070,24 +3476,42 @@ def _main_inner():
                 got = api.get_orders(svc["service_id"], count=1)
             except RuntimeError as e:
                 log(str(e))
-                countdown(60, "Jeda sesudah error API")
+                m_ra = re.search(r"retry_after=(\d+)", str(e))
+                wait_s = min(900, max(30, int(m_ra.group(1)))) if m_ra else 60
+                countdown(wait_s, "Jeda sesudah error API")
                 continue
-            for order in got.get("orders", []):
+            raw_orders = got.get("orders") or got.get("data") or []
+            if isinstance(raw_orders, dict):
+                raw_orders = list(raw_orders.values())
+            for order in raw_orders:
+                if not isinstance(order, dict):
+                    continue
                 kind = svc["action"]
-                tgt = target_username(order.get("url", ""))
+                oid = task_id_of(order)
+                oacct = order.get("account") or order.get("username") or username
+                ourl, tgt = extract_target(order, {}, kind)
+                # Validasi SEBELUM aksi IG: order tanpa id/akun/target
+                # valid tidak boleh membakar aksi yang tak bisa
+                # di-report, dan order sama tidak dikerjakan dua kali.
+                if not oid or not ourl or oid in seen_orders:
+                    log(f"Order dilewati (id={oid} target_valid="
+                        f"{bool(ourl)} duplikat={oid in seen_orders}).")
+                    continue
+                seen_orders.add(oid)
+                order = {**order, "order_id": oid, "account": oacct,
+                         "url": ourl,
+                         "reward": _task_number(order.get("reward"))}
                 stat_bump("attempted")
                 log(f"Order {kind} reward ${order.get('reward')} "
-                    f"id {order.get('order_id')} target {order.get('url')}")
+                    f"id {oid} target {ourl}")
                 countdown(action_delay(),
                           "Jeda manusiawi sebelum aksi Instagram")
+                ok = False
                 try:
-                    if kind == "follow" and tgt:
+                    if kind == "follow":
                         ok = ig.follow(tgt)
                     elif kind == "like":
-                        code = order.get("url", "").rstrip("/").split("/")[-1]
-                        ok = ig.like(shortcode_to_media_id(code), code=code)
-                    else:
-                        ok = False
+                        ok = ig.like(shortcode_to_media_id(tgt), code=tgt)
                 except RateLimited as e:
                     stat_bump("rate_limited"); stat_bump("failed")
                     log(f"RATE-LIMIT IG 429 tahap={e.stage} "
@@ -3115,10 +3539,21 @@ def _main_inner():
                     notify(f"Bot PR.SOCIAL berhenti: shield Instagram ({e}). "
                            "Jangan jalan lagi sebelum cooldown/ganti IP.")
                     return
+                except Exception as e:
+                    log(f"Eksekusi IG error order={oid}: "
+                        f"{type(e).__name__}: {e}")
+                    ok = False
                 if ok:
                     countdown(action_delay(),
                               "Tunggu sebelum report")
-                    res = api.report(order["order_id"], order["account"])
+                    try:
+                        res = api.report(order["order_id"], order["account"])
+                    except Exception as e:
+                        # Aksi IG sudah terjadi; report gagal dicatat,
+                        # order tidak diulang (seen_orders), run lanjut.
+                        log(f"Report order {oid} GAGAL: {e}. Aksi IG "
+                            "sudah OK, status bayaran belum terkonfirmasi.")
+                        res = {}
                     quota.record(kind)
                     note_done(order.get("reward"))
                     done += 1
@@ -3159,9 +3594,17 @@ def _main_inner():
                            f"sesudah {done} task.")
                     countdown(REST_SECONDS,
                               f"Istirahat sesudah {done} task")
-        if not progressed:
-            log("Tidak ada order yang bisa dikerjakan. Berhenti.")
-            break
+        if progressed:
+            empty_streak = 0
+        else:
+            empty_streak += 1
+            if empty_streak >= 3:
+                log("Tidak ada order yang bisa dikerjakan sesudah "
+                    "3x coba. Berhenti.")
+                break
+            log(f"Belum ada order bisa dikerjakan "
+                f"({empty_streak}/3), tunggu lalu coba lagi...")
+            countdown(60, "Tunggu order baru")
     log(f"Selesai. {done} task hari ini.")
 
 

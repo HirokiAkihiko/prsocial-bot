@@ -161,3 +161,14 @@ Modalnya cuma dua: API key pr.social (config.json) + cookie Instagram
 akun kedua (ig_cookies.txt). Dua-duanya file lokal di HP, jangan kirim
 ke chat atau ke siapa pun. Sesudah test, logout IG buat rotasi sesi
 kalau cookie pernah terekspos, lalu ambil cookie fresh.
+- Logic ambil task (exe-v16): parsing cab-data tahan perubahan
+  bentuk (list dict/list, angka string, field berganti nama dekat),
+  pagination diikuti bila server menyatakan ada halaman berikutnya
+  (maks 3), akun sosial dipilih yang username-nya cocok config,
+  target divalidasi per aksi sebelum eksekusi IG (target kosong/
+  salah = cancel tanpa aksi), SLOTS_TAKEN/NO_COMMENTS/task
+  kedaluwarsa dilewati cepat, cookie pr.social kedaluwarsa dan
+  rate-limit start menghentikan run, api-check diulangi sekali
+  bila jaringan/5xx. Mode API: order divalidasi sebelum aksi,
+  duplikat tidak dikerjakan dua kali, report gagal tidak
+  membunuh run.
