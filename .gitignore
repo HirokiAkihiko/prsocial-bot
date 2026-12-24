@@ -7,3 +7,5 @@ __pycache__/
 dist/
 license.txt*
 daily_state.json
+error.log
+prsocial-log-*.txt
