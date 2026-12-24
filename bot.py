@@ -23,11 +23,12 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v18"
+BOT_VERSION = "exe-v19"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
 ERROR_LOG_PATH = os.path.join(BASE, "error.log")
+PENDING_LOG_PATH = os.path.join(BASE, "pending_log.json")
 # Penerima log diagnostik penjual (Cloudflare Worker + KV).
 # Yang dikirim hanya ringkasan + baris log yang sudah disensor;
 # cookie, token Telegram, dan API key TIDAK PERNAH ikut.
@@ -417,6 +418,27 @@ def login_page_signs(text, url=""):
         signs.append("not-logged-in")
     return signs
 
+def challenge_page_signs(text):
+    """Tanda halaman anti-bot/Cloudflare (status 200 tapi bukan
+    halaman task): judul Just a moment, cf-chl, Turnstile.
+    Halaman seperti ini tidak memuat cab-data, jadi gejalanya
+    persis 'status 200 cab-data tidak ketemu' yang berubah-ubah,
+    padahal di browser client halaman tampil normal karena
+    browsernya lolos pemeriksaan."""
+    low = (text or "")[:200000].lower()
+    signs = []
+    for needle, label in (
+            ("just a moment", "just-a-moment"),
+            ("attention required", "attention-required"),
+            ("cf-chl", "cf-chl"),
+            ("challenges.cloudflare.com", "cf-turnstile"),
+            ("turnstile", "turnstile"),
+            ("verify you are human", "verify-human"),
+            ("checking your browser", "checking-browser")):
+        if needle in low:
+            signs.append(label)
+    return signs
+
 def task_page_diag(r, text):
     """Diagnostik satu baris saat daftar task gagal dibaca, buat
     log layar + history.log + log server: status, ukuran badan,
@@ -429,12 +451,15 @@ def task_page_diag(r, text):
         ctype = cenc = "-"
     body = text or ""
     signs = login_page_signs(body, getattr(r, "url", ""))
+    chal = challenge_page_signs(body)
     return (f"status={r.status_code} bytes={len(body.encode('utf-8', 'replace'))} "
             f"content-type={clean_one_line(ctype, 40)} "
             f"encoding={clean_one_line(cenc, 20)} "
             f"url={clean_one_line(getattr(r, 'url', '-'), 80)} "
             f"judul={page_title(body)!r} "
             f"tanda-login={','.join(signs) or '-'} "
+            f"tanda-challenge={','.join(chal) or '-'} "
+            f"ada-cab-data={'cab-data' in body} "
             f"awal={clean_one_line(body, 180)!r}")
 
 def response_body_text(r):
@@ -490,10 +515,12 @@ def fetch_task_page(pr, url):
     else:
         variants += [url, url]
     diag = "-"
+    pr_warm_up(pr)
     for attempt, try_url in enumerate(variants, 1):
         try:
-            r = pr.get(try_url, timeout=30,
-                       headers=dict(_TASK_PAGE_HEADERS))
+            hdrs = dict(_TASK_PAGE_HEADERS)
+            hdrs["Referer"] = "https://pr.social/"
+            r = pr.get(try_url, timeout=30, headers=hdrs)
         except Exception as e:
             diag = f"jaringan {type(e).__name__}: {e}"
             log(f"Ambil daftar task percobaan {attempt}/"
@@ -515,12 +542,23 @@ def fetch_task_page(pr, url):
         signs = login_page_signs(text, getattr(r, "url", ""))
         if signs and r.status_code == 200:
             return None, "auth", diag
+        chal = challenge_page_signs(text)
+        if chal:
+            log(f"Ambil daftar task percobaan {attempt}/"
+                f"{len(variants)} kena halaman anti-bot "
+                f"({','.join(chal)}): {diag}")
+            if attempt < len(variants):
+                time.sleep(random.uniform(8, 15))
+            continue
         log(f"Ambil daftar task percobaan {attempt}/"
             f"{len(variants)} belum terbaca: {diag}")
         if attempt < len(variants):
             time.sleep(random.uniform(5, 10)
                        if r.status_code == 429
                        else random.uniform(2, 4))
+    if "tanda-challenge=" in diag and \
+            "tanda-challenge=-" not in diag:
+        return None, "challenge", diag
     return None, "fail", diag
 
 def pagination_next(pagination, fetched_pages):
@@ -1166,6 +1204,9 @@ def begin_run(cfg, mode="-"):
                   "started": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     # Kepala log diagnostik: cukup buat membedah masalah client
     # tanpa cookie/token. File: history.log di folder EXE.
+    # Clear SEBELUM kepala run: dulu clear sesudahnya, jadi kepala
+    # run tidak pernah ikut terkirim ke server.
+    _RUN_LINES.clear()
     log(f"=== RUN MULAI versi={BOT_VERSION} mode={mode} "
         f"akun={_RUN_CFG.get('ig_username') or '-'} ===")
     log(f"Akun aktif: {_RUN_CFG.get('_account_label') or _RUN_CFG.get('ig_username') or '-'}; "
@@ -1175,7 +1216,6 @@ def begin_run(cfg, mode="-"):
         f"{LONG_REST_EVERY} task")
     log(f"Fingerprint: {fingerprint_summary(_RUN_CFG)} "
         "(menu 10; bukan jaminan anti-banned)")
-    _RUN_LINES.clear()
     log(f"Kuota hari ini: {_QUOTA.summary()}")
     if log_sending_enabled():
         log("Log diagnostik run ini terkirim ke server penjual "
@@ -1266,18 +1306,65 @@ def send_run_log(event, stats):
                   if stats.get("reward_known") else None,
         "lines": [redact(x) for x in _RUN_LINES[-500:]],
     }
+    flush_pending_log()
+    last = "-"
+    for attempt in (1, 2):
+        try:
+            r = requests.post(LOG_SERVER_URL, json=payload, timeout=20,
+                              headers={"X-Log-Token": LOG_INGEST_TOKEN})
+            if r.status_code == 200:
+                log("Log diagnostik terkirim ke server penjual "
+                    "(tanpa cookie/token). Matikan di menu 7 bila "
+                    "tidak mau.")
+                return True
+            last = (f"HTTP {r.status_code} "
+                    f"{clean_one_line(getattr(r, 'text', ''), 120)}")
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+        log(f"Kirim log ke server gagal percobaan {attempt}/2: "
+            f"{redact(last)}")
+        if attempt == 1:
+            time.sleep(3)
+    # Gagal dua kali: simpan payload tersensor buat dikirim ulang
+    # run berikutnya, jangan hilang diam-diam. Isi file ini sama
+    # dengan yang akan dikirim, tanpa cookie/token.
+    try:
+        with open(PENDING_LOG_PATH, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.chmod(PENDING_LOG_PATH, 0o600)
+        log(f"Log belum terkirim, disimpan di "
+            f"{os.path.basename(PENDING_LOG_PATH)} dan dicoba "
+            "lagi run berikutnya. Log lokal tetap di history.log "
+            "(menu 5/6).")
+    except OSError as e:
+        log(f"Gagal simpan log pending: {e}. Log lokal tetap di "
+            "history.log (menu 5/6).")
+    return False
+
+def flush_pending_log():
+    """Kirim ulang log run sebelumnya yang gagal terkirim.
+    Dipanggil sebelum kirim log baru dan saat menu dibuka.
+    Kegagalan tampil di layar, file pending dipertahankan."""
+    if not os.path.isfile(PENDING_LOG_PATH):
+        return False
+    try:
+        payload = json.load(open(PENDING_LOG_PATH, encoding="utf-8"))
+    except Exception:
+        return False
     try:
         r = requests.post(LOG_SERVER_URL, json=payload, timeout=20,
                           headers={"X-Log-Token": LOG_INGEST_TOKEN})
         if r.status_code == 200:
-            log("Log diagnostik terkirim ke server penjual "
-                "(tanpa cookie/token). Matikan di menu 7 bila tidak mau.")
+            os.remove(PENDING_LOG_PATH)
+            log("Log pending run sebelumnya terkirim ke server "
+                "penjual.")
             return True
-        log(f"Kirim log ke server gagal: HTTP {r.status_code}. "
-            "Log tetap ada di history.log (menu 5/6).")
+        log(f"Kirim ulang log pending gagal: HTTP {r.status_code} "
+            f"{clean_one_line(getattr(r, 'text', ''), 120)}. "
+            "Dicoba lagi run berikutnya.")
     except Exception as e:
-        log(f"Kirim log ke server gagal: {type(e).__name__}. "
-            "Log tetap ada di history.log (menu 5/6).")
+        log(f"Kirim ulang log pending gagal: "
+            f"{type(e).__name__}: {e}. Dicoba lagi run berikutnya.")
     return False
 
 def toggle_log_sending_menu():
@@ -1915,6 +2002,9 @@ def parse_cookie_text(text, known_names=()):
                     jar.setdefault(k, v)
     if known_names:
         blob = text or ""
+        for m in re.finditer(r"(remember_web_[A-Za-z0-9]+)[ \t=]+"
+                             r"([A-Za-z0-9%+/=_\-|]+)", blob):
+            jar.setdefault(m.group(1), m.group(2))
         events = []
         for name in known_names:
             # nilai boleh menempel langsung sesudah nama (blob CMD),
@@ -2063,6 +2153,8 @@ def _cookie_items(session):
     jar = getattr(session, "cookies", None)
     if jar is None:
         return {}
+    if isinstance(jar, dict):
+        return {k: v for k, v in jar.items() if v}
     get_dict = getattr(jar, "get_dict", None)
     if callable(get_dict):
         try:
@@ -2132,6 +2224,93 @@ def session_with(cookies, referer, ua=None, fingerprint=None):
                 pass
     s._fingerprint = fingerprint
     return s
+
+def pr_desktop_ua(ua):
+    """User-Agent desktop untuk pr.social. Di browser client
+    pr.social dibuka dari Chrome Windows, sedangkan bot selama
+    ini memakai UA Android (buat Instagram) ke pr.social:
+    UA mobile + TLS library Python dari IP Windows adalah
+    kombinasi yang gampang kena halaman anti-bot sesekali
+    (200 tanpa cab-data). Versi Chrome disamakan dengan UA IG
+    akun supaya tetap konsisten, platformnya desktop."""
+    m = re.search(r"Chrome/(\d+(?:\.\d+)*)", ua or "")
+    ver = m.group(1) if m else "124.0.6367.82"
+    return ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{ver} Safari/537.36")
+
+def pr_session(cookies, ua, fingerprint=None):
+    """Sesi pr.social seperti browser desktop client: UA Windows,
+    Client Hints Windows, tanpa Referer diri sendiri pada
+    navigasi pertama. Fingerprint Android tetap hanya untuk IG."""
+    dua = pr_desktop_ua(ua)
+    s = _make_session(fingerprint)
+    headers = _ordered_browser_headers(
+        dua, "", None, tls_mode=getattr(s, "_tls_mode", ""))
+    try:
+        s.headers.clear()
+    except Exception:
+        pass
+    s.headers.update(headers)
+    for k, v in cookies.items():
+        try:
+            s.cookies.set(k, v)
+        except Exception:
+            try:
+                s.cookies.update({k: v})
+            except Exception:
+                pass
+    s._fingerprint = fingerprint
+    s._pr_ua = dua
+    s._warmed_up = False
+    return s
+
+def pr_warm_up(pr):
+    """Buka homepage dulu seperti orang mengetik alamat lalu
+    klik menu Tugas: cookie yang diset server (sesi/CSRF/
+    Cloudflare) masuk jar, lalu /tasks diminta dengan Referer
+    homepage dan sec-fetch-site same-origin. Sekali per sesi.
+    Gagal warm-up tidak menghentikan run, /tasks tetap dicoba
+    dan diagnostiknya yang menentukan."""
+    if getattr(pr, "_warmed_up", False):
+        return
+    pr._warmed_up = True
+    headers = dict(_TASK_PAGE_HEADERS)
+    headers["sec-fetch-site"] = "none"
+    headers.pop("Referer", None)
+    try:
+        r = pr.get("https://pr.social/", timeout=30, headers=headers)
+        text = response_body_text(r)
+        log(f"Warm-up pr.social: HTTP {r.status_code} "
+            f"judul={page_title(text)!r} "
+            f"tanda-login={','.join(login_page_signs(text, getattr(r, 'url', ''))) or '-'} "
+            f"tanda-challenge={','.join(challenge_page_signs(text)) or '-'}")
+    except Exception as e:
+        log(f"Warm-up pr.social gagal: {type(e).__name__}: {e}. "
+            "Lanjut ambil daftar task.")
+    time.sleep(random.uniform(1, 2))
+
+def pr_post(pr, url, body=None):
+    """POST /api/tasks/... seperti ask() di JS halaman task:
+    XHR JSON, X-XSRF-TOKEN dari cookie XSRF-TOKEN (di-decode),
+    Referer halaman task, sec-fetch empty/cors/same-origin.
+    Selama ini bot POST tanpa header itu; start memang pernah
+    berhasil, tapi bentuknya tidak sama dengan browser."""
+    import urllib.parse as _up
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://pr.social/tasks",
+        "Origin": "https://pr.social",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    }
+    xsrf = _cookie_items(pr).get("XSRF-TOKEN")
+    if xsrf:
+        headers["X-XSRF-TOKEN"] = _up.unquote(xsrf)
+    return pr.post(url, json=body or {}, timeout=30, headers=headers)
 
 def ensure_user_agent(cfg):
     """Satu akun satu User-Agent konsisten. UA yang sudah tersimpan
@@ -3196,8 +3375,7 @@ def run_setup(new_account=False):
 def discover_web_endpoints(pr_cookies, ua, fingerprint=None):
     """Ambil HTML /tasks terautentikasi, unduh script halamannya,
     ekstrak endpoint ask() untuk mode cookie."""
-    s = session_with(pr_cookies, "https://pr.social/tasks", ua,
-                     fingerprint=fingerprint)
+    s = pr_session(pr_cookies, ua, fingerprint=fingerprint)
     r = s.get("https://pr.social/tasks", timeout=30)
     scripts = sorted(set(re.findall(r'/cab/[A-Za-z0-9_.-]+\.js', r.text)))
     endpoints = set()
@@ -3208,8 +3386,7 @@ def discover_web_endpoints(pr_cookies, ua, fingerprint=None):
     return scripts, sorted(endpoints)
 
 def web_tasks_dump(pr_cookies, ua, fingerprint=None):
-    s = session_with(pr_cookies, "https://pr.social/tasks", ua,
-                     fingerprint=fingerprint)
+    s = pr_session(pr_cookies, ua, fingerprint=fingerprint)
     data, kind, diag = fetch_task_page(s, "https://pr.social/tasks")
     if data is None:
         print(f"daftar task tidak terbaca (kind={kind}):", diag)
@@ -3245,8 +3422,7 @@ COMMENTS = ["Keren banget ini", "Mantap, suka banget", "Bagus sekali postinganny
 
 def _cancel_task(pr, task_id):
     try:
-        r = pr.post(f"https://pr.social/api/tasks/{task_id}/cancel",
-                    json={}, timeout=30)
+        r = pr_post(pr, f"https://pr.social/api/tasks/{task_id}/cancel")
         log(f"Cancel task {task_id}: HTTP {r.status_code}")
     except Exception as e:
         log(f"Cancel task {task_id} gagal: {type(e).__name__}: {e}")
@@ -3256,9 +3432,9 @@ def run_cookie_mode(cfg, max_tasks):
                                  if isinstance(cfg, dict) else None)
     fp = ensure_fingerprint(cfg)
     ua = fp["user_agent"] if fp else ensure_user_agent(cfg)
-    pr = session_with(load_cookies(_safe_base_path(
-                      cfg.get("pr_cookie_file", "pr_cookies.txt"))),
-                      "https://pr.social/tasks", ua, fingerprint=fp)
+    pr = pr_session(load_cookies(_safe_base_path(
+                    cfg.get("pr_cookie_file", "pr_cookies.txt"))),
+                    ua, fingerprint=fp)
     ig = Instagram(load_cookies(_safe_base_path(
                    cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua,
                    fingerprint=fp)
@@ -3297,11 +3473,23 @@ def run_cookie_mode(cfg, max_tasks):
                     _RUN_STATS["stopped"] = "cookie pr.social kedaluwarsa"
                 return
             if data is None:
-                log("Gagal ambil daftar task sesudah beberapa "
-                    "percobaan, halaman task tanpa data terbaca "
-                    f"({diag})")
-                if _RUN_STATS is not None:
-                    _RUN_STATS["stopped"] = "daftar task tidak terbaca"
+                if kind == "challenge":
+                    log("Gagal ambil daftar task: pr.social "
+                        "memberi halaman anti-bot ke bot, bukan "
+                        f"halaman task ({diag}). Buka pr.social "
+                        "di browser sampai halaman Tugas tampil, "
+                        "lalu export cookie baru (termasuk "
+                        "cf_clearance bila ada) dan setup ulang.")
+                    if _RUN_STATS is not None:
+                        _RUN_STATS["stopped"] = \
+                            "halaman anti-bot pr.social"
+                else:
+                    log("Gagal ambil daftar task sesudah beberapa "
+                        "percobaan, halaman task tanpa data terbaca "
+                        f"({diag})")
+                    if _RUN_STATS is not None:
+                        _RUN_STATS["stopped"] = \
+                            "daftar task tidak terbaca"
                 return
             pg, accts, rows_pg, pag = extract_task_page(data)
             if fetched == 1:
@@ -3398,8 +3586,8 @@ def run_cookie_mode(cfg, max_tasks):
         countdown(pre_task_delay(), "Jeda sebelum ambil task")
         body = {"social_account_id": acct["id"]} if acct and acct.get("id") else {}
         try:
-            start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start",
-                            json=body, timeout=30)
+            start = pr_post(pr, f"https://pr.social/api/tasks/{task['id']}/start",
+                            body)
         except Exception as e:
             log(f"Start task {task['id']} GAGAL: {type(e).__name__}: {e}")
             countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
@@ -3600,9 +3788,8 @@ def run_cookie_mode(cfg, max_tasks):
         # pada check ini. Hasil check dicatat apa adanya.
         for attempt in (1, 2):
             try:
-                check = pr.post(
-                    f"https://pr.social/api/tasks/{task['id']}/api-check",
-                    json={}, timeout=30)
+                check = pr_post(
+                    pr, f"https://pr.social/api/tasks/{task['id']}/api-check")
                 log("Check " + summarize_response(check.status_code, check.text, check.headers))
                 if check.status_code >= 500 and attempt == 1:
                     countdown(random.randint(10, 20),
@@ -3759,6 +3946,8 @@ def _main_inner():
         input("Enter untuk keluar...")
         return
     if not (args.setup or args.cookie_live or args.web_tasks or args.discover or args.live):
+        if log_sending_enabled(load_config()):
+            flush_pending_log()
         while True:
             show_main_menu(load_config())
             pilih = input(_ansi("bold", _ansi("cyan",
@@ -3771,6 +3960,7 @@ def _main_inner():
             if pilih in ("2", "3"):
                 run_cookie_mode(choose_account_for_run(load_config()),
                                 3 if pilih == "2" else 9999)
+                finish_run()
                 input("Selesai. Enter untuk keluar...")
                 return
             if pilih == "4":
@@ -3804,6 +3994,7 @@ def _main_inner():
         cfg = resolve_account_config(load_config(), args.account or None,
                                      make_active=True)
         run_cookie_mode(cfg, args.max_tasks or 3)
+        finish_run()
         return
     if args.web_tasks:
         cfg = resolve_account_config(load_config(), args.account or None,

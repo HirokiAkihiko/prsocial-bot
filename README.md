@@ -191,3 +191,14 @@ kalau cookie pernah terekspos, lalu ambil cookie fresh.
   pr.social mati) dibedakan dari halaman task tanpa data.
   Kegagalan mencatat diagnostik tersensor (status, ukuran badan,
   encoding, judul, tanda login, potongan awal) ke log server.
+- Ambil daftar task (exe-v19): sesi pr.social sekarang seperti
+  browser desktop (UA Chrome Windows + Client Hints Windows),
+  bukan UA Android Instagram. Bot membuka homepage dulu
+  (warm-up) baru /tasks dengan Referer homepage, dan POST
+  start/cancel/api-check memakai header XHR + X-XSRF-TOKEN
+  seperti JS halaman task. Halaman anti-bot/Cloudflare
+  (Just a moment/Turnstile, status 200 tanpa cab-data)
+  dikenali dan dilaporkan apa adanya. Log run dikirim langsung
+  sesudah run selesai (sebelum prompt Enter), gagal kirim
+  dicoba ulang sekali lalu disimpan pending_log.json buat
+  dikirim ulang run berikutnya.

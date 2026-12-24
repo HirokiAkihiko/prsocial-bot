@@ -11,3 +11,4 @@ error.log
 prsocial-log-*.txt
 accounts/
 daily_state_*.json
+pending_log.json
