@@ -1,2 +1,5 @@
 requests
 rich
+# Opsional: TLS impersonation untuk menu 10 fingerprint.
+# Tanpa library ini bot tetap jalan (fallback requests).
+curl_cffi
