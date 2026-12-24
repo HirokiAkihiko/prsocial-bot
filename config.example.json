@@ -1,1 +1,15 @@
-{"api_token":"prsa_GANTI_DENGAN_KUNCI_KAMU","daily_target_max":80,"daily_target_min":50,"ig_cookie_file":"ig_cookies.txt","ig_username":"hiroki.akihiko"}
+{
+ "api_token": "prsa_GANTI_DENGAN_KUNCI_KAMU",
+ "daily_target_max": 80,
+ "daily_target_min": 50,
+ "ig_cookie_file": "ig_cookies.txt",
+ "ig_username": "hiroki.akihiko",
+ "daily_limits": {
+  "follow": 40,
+  "like": 60,
+  "comment": 20
+ },
+ "telegram_bot_token": "",
+ "telegram_chat_id": "",
+ "delete_cookie_files_after_stop": false
+}
