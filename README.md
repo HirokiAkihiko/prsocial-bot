@@ -17,6 +17,13 @@ pr.social dan instagram.com.
 4. Tempel cookie IG ke file `ig_cookies.txt` (format header
    `a=b; c=d` atau Netscape cookies.txt, dua-duanya bisa).
 
+Cara paling gampang di Windows (EXE): ekspor cookie Instagram dan
+pr.social pakai ekstensi Get cookies.txt LOCALLY, taruh file .txt
+hasilnya (mis. `www.instagram.com_cookies.txt`) di folder yang sama
+dengan EXE, buka EXE, pilih menu setup, lalu tekan Enter saat file-nya
+ditawarkan. Bot menyalin isinya ke `ig_cookies.txt`/`pr_cookies.txt`.
+Tempel manual tetap bisa: ketik `tempel` saat ditanya.
+
 ## Jalanin di Termux
 
 pkg update && pkg upgrade -y
