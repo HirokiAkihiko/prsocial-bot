@@ -334,31 +334,34 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
     if quota:
         rows.append(("kv2", "Kuota", quota))
     if _console is not None:
-        t = _RichText()
-        for kind, *v in rows:
-            if kind == "head":
-                t.append(v[0] + "\n", style="bold green")
-            elif kind == "kv":
-                t.append("\u251c\u2500 ", style="green")
-                t.append(f"{v[0]:<9}", style="cyan")
-                t.append(f" {v[1]}\n")
-            elif kind == "sub":
-                t.append("\u251c\u2500 ", style="green")
-                t.append(v[0] + "\n", style="bold cyan")
-            elif kind == "kv2":
-                t.append("\u2502  \u251c\u2500 ", style="green")
-                t.append(f"{v[0]:<9}", style="cyan")
-                t.append(f": {v[1]}\n")
-            elif kind == "sub2":
-                t.append("\u251c\u2500 ", style="green")
-                t.append(v[0] + "\n", style="bold magenta")
-            elif kind == "result":
-                t.append("\u2502  \u251c\u2500 ", style="green")
-                t.append(v[0] + "\n",
-                         style="bold green" if ok else "bold red")
-        _console.print(_RichPanel(t, title="[bold cyan]PR.SOCIAL[/bold cyan]",
-                                  border_style="green", expand=False))
-        return
+      try:
+          t = _RichText()
+          for kind, *v in rows:
+              if kind == "head":
+                  t.append(v[0] + "\n", style="bold green")
+              elif kind == "kv":
+                  t.append("\u251c\u2500 ", style="green")
+                  t.append(f"{v[0]:<9}", style="cyan")
+                  t.append(f" {v[1]}\n")
+              elif kind == "sub":
+                  t.append("\u251c\u2500 ", style="green")
+                  t.append(v[0] + "\n", style="bold cyan")
+              elif kind == "kv2":
+                  t.append("\u2502  \u251c\u2500 ", style="green")
+                  t.append(f"{v[0]:<9}", style="cyan")
+                  t.append(f": {v[1]}\n")
+              elif kind == "sub2":
+                  t.append("\u251c\u2500 ", style="green")
+                  t.append(v[0] + "\n", style="bold magenta")
+              elif kind == "result":
+                  t.append("\u2502  \u251c\u2500 ", style="green")
+                  t.append(v[0] + "\n",
+                           style="bold green" if ok else "bold red")
+          _console.print(_RichPanel(t, title="[bold cyan]PR.SOCIAL[/bold cyan]",
+                                    border_style="green", expand=False))
+          return
+      except Exception:
+        pass  # panel rich gagal (mis. encoding CMD): lanjut fallback teks
     # Fallback ANSI manual
     lines = []
     for kind, *v in rows:
@@ -375,13 +378,17 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
         elif kind == "result":
             lines.append("\u2502  \u251c\u2500 " +
                          _ansi("bold", _ansi("green" if ok else "red", v[0])))
-    width = max(len(re.sub(r"\033\[[0-9;]*m", "", x)) for x in lines) + 2
-    title = " PR.SOCIAL "
-    top = "\u250c\u2500" + title + "\u2500" * max(0, width - len(title) - 1) + "\u2510"
-    print(_ansi("green", top))
-    for x in lines:
-        print(_ansi("green", "\u2502 ") + x)
-    print(_ansi("green", "\u2514" + "\u2500" * width + "\u2518"), flush=True)
+    try:
+        width = max(len(re.sub(r"\033\[[0-9;]*m", "", x)) for x in lines) + 2
+        title = " PR.SOCIAL "
+        top = "\u250c\u2500" + title + "\u2500" * max(0, width - len(title) - 1) + "\u2510"
+        print(_ansi("green", top))
+        for x in lines:
+            print(_ansi("green", "\u2502 ") + x)
+        print(_ansi("green", "\u2514" + "\u2500" * width + "\u2518"), flush=True)
+    except Exception:
+        for kind, *v in rows:
+            print("PR.SOCIAL | " + " | ".join(str(x) for x in v), flush=True)
 
 
 IG_COOKIE_NAMES = [
@@ -969,6 +976,14 @@ def web_tasks_dump(pr_cookies, ua):
 COMMENTS = ["Keren banget ini", "Mantap, suka banget", "Bagus sekali postingannya",
             "Wah keren, lanjutkan", "Suka banget sama ini", "Top banget ini"]
 
+def _cancel_task(pr, task_id):
+    try:
+        r = pr.post(f"https://pr.social/api/tasks/{task_id}/cancel",
+                    json={}, timeout=30)
+        log(f"Cancel task {task_id}: HTTP {r.status_code}")
+    except Exception as e:
+        log(f"Cancel task {task_id} gagal: {type(e).__name__}: {e}")
+
 def run_cookie_mode(cfg, max_tasks):
     ua = cfg.get("user_agent") or random_android_ua()
     pr = session_with(load_cookies(os.path.join(BASE, "pr_cookies.txt")),
@@ -977,37 +992,67 @@ def run_cookie_mode(cfg, max_tasks):
     username = cfg.get("ig_username")
     show_warning()
     quota = begin_run(cfg)
-    done, seen = 0, set()
+    done, seen, attempted, seen_reset = 0, set(), 0, False
     while done < max_tasks:
         wait_hourly_limit()
-        r = pr.get("https://pr.social/tasks", timeout=30)
+        try:
+            r = pr.get("https://pr.social/tasks", timeout=30)
+        except Exception as e:
+            log(f"Gagal ambil daftar task: {type(e).__name__}: {e}")
+            return
         m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
         if not m:
             log(f"Gagal ambil daftar task, status {r.status_code}")
             return
-        page = json.loads(m.group(1)).get("page", {})
+        try:
+            page = json.loads(m.group(1)).get("page", {})
+        except ValueError as e:
+            log(f"Data task tidak terbaca: {e}")
+            return
         acct = next((a for a in page.get("accounts", [])
                      if a.get("platform") == "instagram"), None)
-        rows = [x for x in page.get("list", {}).get("rows", [])
-                if x.get("platform") == "instagram" and x.get("id") not in seen
-                and x.get("action") in ("follow", "like", "comment")]
-        capped = [x for x in rows if not quota.can(x.get("action"))]
-        rows = [x for x in rows if quota.can(x.get("action"))]
+        all_rows = page.get("list", {}).get("rows", []) or []
+        ig_rows = [x for x in all_rows if x.get("platform") == "instagram"]
+        act_rows = [x for x in ig_rows
+                    if x.get("action") in ("follow", "like", "comment")]
+        fresh = [x for x in act_rows if x.get("id") not in seen]
+        capped = [x for x in fresh if not quota.can(x.get("action"))]
+        rows = [x for x in fresh if quota.can(x.get("action"))]
         rows.sort(key=lambda x: -x.get("reward", 0))
         if not rows:
-            if capped:
-                log(f"Semua task tersisa mentok batas harian. Kuota: {quota.summary()}")
-            else:
-                log("Tidak ada task Instagram di halaman ini.")
+            log(f"Tidak ada task yang bisa diambil. Total row {len(all_rows)}, "
+                f"Instagram {len(ig_rows)}, aksi follow/like/comment "
+                f"{len(act_rows)}, tersaring seen {len(act_rows) - len(fresh)}, "
+                f"mentok kuota harian {len(capped)}. "
+                f"Task dicoba run ini: {attempted}, selesai: {done}. "
+                f"Kuota: {quota.summary()}")
+            # Halaman task berganti isi: bila semua tersaring seen,
+            # reset sekali dan ambil ulang sebelum menyerah.
+            if act_rows and not fresh and not seen_reset:
+                seen_reset = True
+                seen.clear()
+                log("Semua task tersaring seen, seen direset, ambil ulang sekali...")
+                countdown(random.randint(20, 45), "Jeda sebelum ambil ulang")
+                continue
             return
         task = rows[0]
         seen.add(task["id"])
-        log(f"Task {task['action']} reward ${task.get('reward')} id {task['id']}")
+        attempted += 1
+        act = task["action"]
+        log(f"Task {act} reward ${task.get('reward')} id {task['id']}")
         countdown(random.randint(5, 15), "Jeda sebelum ambil task")
         body = {"social_account_id": acct["id"]} if acct else {}
-        start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start", json=body, timeout=30)
+        try:
+            start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start",
+                            json=body, timeout=30)
+        except Exception as e:
+            log(f"Start task {task['id']} GAGAL: {type(e).__name__}: {e}")
+            countdown(random.randint(30, 90), "Start gagal, jeda sebelum task berikutnya")
+            continue
         log(f"Start HTTP {start.status_code}: {start.text[:400]}")
         if start.status_code != 200:
+            log(f"Task {task['id']} tidak jadi diambil (start HTTP "
+                f"{start.status_code}), lanjut task berikutnya.")
             countdown(random.randint(30, 90), "Start gagal, jeda sebelum task berikutnya")
             continue
         try:
@@ -1020,29 +1065,48 @@ def run_cookie_mode(cfg, max_tasks):
         log(f"Target: {target}")
         countdown(random.randint(*PRE_ACTION_DELAY),
                   "Jeda manusiawi sebelum aksi Instagram")
-        ok = False
+        ok, err = False, None
+        log(f"Mengeksekusi IG {act} ke {target} ...")
         try:
-            if "follow" in task["action"]:
+            if act == "follow":
                 name = target.rstrip("/").split("/")[-1].lstrip("@")
                 ok = ig.follow(name)
-            elif "like" in task["action"] or "comment" in task["action"]:
+            elif act in ("like", "comment"):
                 code = target.rstrip("/").split("/")[-1]
                 mid = shortcode_to_media_id(code)
-                if "comment" in task["action"]:
+                if act == "comment":
                     text = detail.get("comment") or task.get("comment") or random.choice(COMMENTS)
                     ok = ig.comment(mid, text)
                 else:
                     ok = ig.like(mid)
+            else:
+                err = f"aksi tidak dikenal: {act}"
         except Shield as e:
-            log(f"SHIELD IG: {e}. Berhenti total, task dibatalkan.")
+            log(f"SHIELD IG: {e}. Eksekusi IG: GAGAL (shield). "
+                "Berhenti total, task dibatalkan.")
             if _RUN_STATS is not None:
                 _RUN_STATS["stopped"] = f"shield Instagram: {e}"
             notify(f"Bot PR.SOCIAL berhenti: shield Instagram ({e}). "
                    "Jangan jalan lagi sebelum cooldown/ganti IP.")
-            pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
+            show_task_panel(
+                tugas=f"Instagram {act.capitalize()}",
+                reward=task.get("reward"), link=target,
+                username=(target.rstrip("/").split("/")[-1] if target else "-"),
+                status=f"shield: {e}", eligible=False,
+                account=username or "-", wait="-",
+                action_label=f"Auto {act.capitalize()} Instagram",
+                ok=False,
+                detail_label="Following" if act == "follow" else ("Liked" if act == "like" else "Commented"),
+                detail_value=False)
+            _cancel_task(pr, task["id"])
             return
-        log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'}")
-        act = task["action"]
+        except Exception as e:
+            # Error jaringan/parse IG tidak boleh membunuh run diam-diam:
+            # catat sebagai GAGAL, panel, cancel, lanjut task berikutnya.
+            err = f"{type(e).__name__}: {e}"
+            ok = False
+        log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'}"
+            + (f" ({err})" if err else ""))
         if ok:
             quota.record(act)
         show_task_panel(
@@ -1051,28 +1115,34 @@ def run_cookie_mode(cfg, max_tasks):
             username=(target.rstrip("/").split("/")[-1] if target else "-"),
             status="queued" if ok else "gagal",
             eligible=bool(ok), account=username or "-",
-            wait="60 menit",
+            wait="60 menit" if ok else "-",
             action_label=f"Auto {act.capitalize()} Instagram",
             ok=ok,
             detail_label="Following" if act == "follow" else ("Liked" if act == "like" else "Commented"),
             detail_value=bool(ok),
             user_id=getattr(ig, "last_uid", None) if act == "follow" else None)
         if not ok:
-            pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
+            _cancel_task(pr, task["id"])
             countdown(random.randint(*DELAYS.get(act, (60, 120))),
                       "Jeda antar task")
             continue
         countdown(random.randint(*CHECK_DELAY), "Tunggu sebelum check")
-        check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check", json={}, timeout=30)
-        log(f"Check HTTP {check.status_code}: {check.text[:400]}")
+        try:
+            check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check",
+                            json={}, timeout=30)
+            log(f"Check HTTP {check.status_code}: {check.text[:400]}")
+        except Exception as e:
+            log(f"Check task {task['id']} GAGAL: {type(e).__name__}: {e}. "
+                "Aksi IG sudah OK, task dihitung selesai lokal.")
         done += 1
         note_done(task.get("reward"))
         mark_task_done(done)
+        log(f"Task {task['id']} selesai ({done}/{max_tasks}). "
+            f"Kuota: {quota.summary()}")
         if done < max_tasks:
             countdown(random.randint(*DELAYS.get(act, (60, 120))),
                       "Jeda antar task")
     log(f"Mode cookie selesai. Task dikerjakan: {done}")
-
 
 LICENSE_SECRET = "ganti-secret-ini-sebelum-jual"
 LICENSE_FILE = os.path.join(BASE, "license.txt")
@@ -1373,6 +1443,11 @@ def _pause_exit():
         pass
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     code = 0
     try:
         _main_inner()
