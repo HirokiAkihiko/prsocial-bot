@@ -81,9 +81,28 @@ python bot.py --live     # eksekusi beneran
   file cookie ikut dihapus sesudah berhenti (default false,
   supaya run berikutnya tidak perlu setup ulang; nyalakan kalau
   mau sesi tidak tertinggal di perangkat).
-- Shield: bot berhenti total kalau IG memberi feedback_required,
-  checkpoint, action blocked, spam, atau HTTP 429. Tunggu 1-2 jam,
-  ganti IP (mode pesawat 10 detik) sebelum jalan lagi.
+- Shield: feedback_required/checkpoint/action blocked/spam =
+  berhenti total. HTTP 429 sekali = cooldown panjang menghormati
+  Retry-After (atau 5-10 menit) lalu lanjut hati-hati; 429
+  berulang = berhenti total. Ini pengurangan risiko, bukan
+  anti-banned.
+- Pengurangan risiko ditandai bot (exe-v11): header dan Client
+  Hints konsisten penuh dengan User-Agent (sec-ch-ua, model,
+  platform-version), sec-fetch, x-ig-app-id, x-csrftoken dan
+  x-ig-www-claim disinkronkan dari respons; urutan manusiawi
+  buka profil -> jeda acak -> follow, sesudah aksi tidak langsung
+  request IG lain; jeda distribusi miring tidak seragam dan
+  sesekali jeda panjang; satu akun satu User-Agent tersimpan di
+  config ("user_agents"), tidak diacak ulang; request seperlunya
+  (uid di-cache, tidak polling profil).
+- Log diagnostik otomatis di history.log (folder EXE): versi,
+  mode, jeda aktif, tiap task id/aksi/reward, status start,
+  target, hasil eksekusi IG + kode HTTP + potongan respons, hasil
+  check, shield/429 + retry-after, ringkasan akhir. Cookie dan
+  token disensor, tidak pernah masuk log. Menu 5 "Lihat log
+  terakhir" menampilkan 50 baris terakhir; menu 6 "Ekspor log"
+  membuat satu file prsocial-log-*.txt siap dikirim ke penjual
+  untuk dibedah.
 - Jangan pakai akun IG utama. Jangan buka IG manual dari akun yang
   sama selama bot jalan.
 
