@@ -5,7 +5,7 @@ Kode terbuka, cookie tidak pernah dikirim ke mana pun selain pr.social
 dan instagram.com. Mode default DRY-RUN (tidak eksekusi apa pun).
 Jalankan beneran: python bot.py --live
 """
-import argparse, getpass, json, os, random, re, sys, time
+import argparse, getpass, json, os, random, re, sys, time, traceback
 from datetime import datetime
 
 try:
@@ -13,10 +13,19 @@ try:
 except ImportError:
     sys.exit("Install dulu: pip install requests")
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+# BASE: EXE PyInstaller one-file mengekstrak ke folder temp (_MEIPASS),
+# jadi __file__ menunjuk temp dan file lisensi/config/cookie hilang tiap
+# jalan. Bila frozen, pakai folder EXE-nya sendiri; selain itu folder bot.py.
+def _base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+BASE = _base_dir()
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
+ERROR_LOG_PATH = os.path.join(BASE, "error.log")
 # Batas harian per aksi (default konservatif, bisa diubah di config.json
 # lewat "daily_limits": {"follow": 40, "like": 60, "comment": 20}).
 # Nilai 0 = aksi itu dimatikan hari itu.
@@ -42,8 +51,11 @@ UA = ("Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
 def log(msg):
     line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
     print(line, flush=True)
-    with open(LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass  # folder tidak bisa ditulis: log layar saja, jangan crash
 
 
 # ---------- Batas harian, notifikasi Telegram, bersih cookie ----------
@@ -884,31 +896,54 @@ def valid_key(key):
     return days
 
 def check_license():
-    if os.path.exists(LICENSE_FILE):
-        key = open(LICENSE_FILE).read().strip()
-        days = valid_key(key)
-        if days:
-            meta_path = LICENSE_FILE + ".json"
-            now = int(time.time())
-            if os.path.exists(meta_path):
-                meta = json.load(open(meta_path))
+    try:
+        if os.path.exists(LICENSE_FILE):
+            with open(LICENSE_FILE, encoding="utf-8") as f:
+                key = f.read().strip()
+            days = valid_key(key)
+            if days:
+                meta_path = LICENSE_FILE + ".json"
+                now = int(time.time())
+                meta = None
+                if os.path.exists(meta_path):
+                    try:
+                        with open(meta_path, encoding="utf-8") as f:
+                            meta = json.load(f)
+                    except (OSError, ValueError):
+                        meta = None  # meta rusak: mulai ulang dari sekarang
+                if not isinstance(meta, dict) or "start" not in meta:
+                    meta = {"start": now, "days": days}
+                    try:
+                        with open(meta_path, "w", encoding="utf-8") as f:
+                            json.dump(meta, f)
+                    except OSError as e:
+                        print(f"Gagal simpan data lisensi di {meta_path}: {e}")
+                        print("Pindahkan EXE ke folder yang bisa ditulis "
+                              "(mis. Documents), lalu buka lagi.")
+                        return False
+                if now < meta["start"] + meta.get("days", days) * 86400:
+                    return True
+                log("Lisensi kedaluwarsa.")
             else:
-                meta = {"start": now, "days": days}
-                json.dump(meta, open(meta_path, "w"))
-            if now < meta["start"] + meta["days"] * 86400:
-                return True
-            log("Lisensi kedaluwarsa.")
-        else:
-            log("Lisensi tidak valid untuk perangkat ini.")
+                log("Lisensi tidak valid untuk perangkat ini.")
+    except OSError as e:
+        print(f"Gagal baca file lisensi {LICENSE_FILE}: {e}")
+        print("Pindahkan EXE ke folder yang bisa ditulis "
+              "(mis. Documents), lalu buka lagi.")
+        return False
     print(f"Device ID: {device_id()}")
     print("Kirim Device ID ke penjual, lalu tempel key di sini:")
     key = input("Key: ").strip()
     if valid_key(key):
-        open(LICENSE_FILE, "w").write(key)
         try:
+            with open(LICENSE_FILE, "w", encoding="utf-8") as f:
+                f.write(key)
             os.chmod(LICENSE_FILE, 0o600)
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"Key benar, tapi gagal simpan ke {LICENSE_FILE}: {e}")
+            print("Pindahkan EXE ke folder yang bisa ditulis "
+                  "(mis. Documents), lalu buka lagi dan isi key sekali lagi.")
+            return False
         print("Lisensi aktif.")
         return True
     print("Key salah.")
@@ -1127,11 +1162,52 @@ def _main_inner():
     log(f"Selesai. {done} task hari ini.")
 
 
+def _pause_exit():
+    """Tahan jendela sampai pengguna menekan Enter. EOF/Ctrl-C di sini
+    tidak boleh membuat jendela tertutup tanpa pesan."""
+    try:
+        input("\nTekan Enter untuk keluar...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
 def main():
+    code = 0
     try:
         _main_inner()
+    except KeyboardInterrupt:
+        print("\nDihentikan pengguna (Ctrl-C).")
+    except EOFError:
+        print("\nInput berakhir (EOF). Bot berhenti.")
+    except SystemExit as e:
+        # sys.exit(pesan) dari load_cookies/setup: tampilkan, jangan
+        # tutup jendela diam-diam. Kode 0/None = keluar normal.
+        if e.code not in (None, 0):
+            print(f"\n{e.code}")
+            code = 1
+    except BaseException:
+        tb = traceback.format_exc()
+        print("\n=== ERROR ===")
+        print(tb)
+        print(f"Error di atas juga tersimpan di {ERROR_LOG_PATH}")
+        print("Kirim isi error.log itu ke penjual kalau butuh bantuan.")
+        try:
+            with open(ERROR_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}]\n{tb}\n")
+        except OSError:
+            pass
+        code = 1
     finally:
-        finish_run()
+        try:
+            finish_run()
+        except Exception:
+            traceback.print_exc()
+    # EXE dobel-klik: jendela tidak boleh tertutup sendiri, apa pun
+    # yang terjadi di atas, termasuk error/EOF/Ctrl-C. Di
+    # terminal/Termux tidak menahan, biar script tidak menggantung.
+    if getattr(sys, "frozen", False):
+        _pause_exit()
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
