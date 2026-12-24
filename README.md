@@ -128,6 +128,21 @@ python bot.py --live     # eksekusi beneran
   otomatis dan tetap memakai ig_cookies.txt/pr_cookies.txt lama,
   jadi tidak perlu setup ulang. Satu akun jalan bergiliran,
   bukan bersamaan, dan batas harian/15 task per jam tetap per akun.
+- Fingerprint anti-banned (exe-v14, menu 10): DEFAULT MATI.
+  Nyalakan sendiri lewat menu 10 atau "fingerprint_enabled":
+  true di config.json. Saat NYALA, tiap akun punya satu profil
+  sidik jari tetap yang realistis (User-Agent, Client Hints,
+  model/platform, bahasa, zona waktu tersimpan di profil;
+  Chrome asli tidak mengirim header zona waktu, jadi bot juga
+  tidak), berbeda antar akun di mesin yang sama, tidak berubah
+  tiap run, urutan header seperti Chrome Android, dan TLS
+  impersonation via curl_cffi bila library-nya ada di EXE
+  (bila tidak, fallback requests biasa, bot tetap jalan).
+  Saat MATI perilaku bot seperti sebelumnya. RISIKO: fitur ini
+  hanya mengurangi kemiripan sidik jari antar akun, BUKAN
+  jaminan anti-banned. Instagram tetap melihat pola perilaku
+  (volume, jeda, urutan aksi) dan alamat IP; akun tetap bisa
+  kena pembatasan/checkpoint/429.
 - Jangan pakai akun IG utama. Jangan buka IG manual dari akun yang
   sama selama bot jalan.
 
