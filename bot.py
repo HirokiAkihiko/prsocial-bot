@@ -17,10 +17,18 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 
-DELAYS = {"follow": (55, 85), "comment": (45, 70), "like": (25, 42)}
-REST_EVERY = 20          # task per sesi sebelum istirahat
-REST_SECONDS = 30 * 60   # 30 menit
-DAILY_TARGET = (50, 80)  # berhenti di angka acak dalam rentang ini
+# Jeda antar task (detik, acak): lebih panjang & manusiawi.
+# Jeda MENGURANGI risiko banned/pembatasan, BUKAN jaminan aman.
+# Akun pemilik sendiri kena pembatasan 23 Des 2026 walau sudah pakai jeda.
+DELAYS = {"follow": (90, 180), "comment": (120, 240), "like": (60, 120)}
+PRE_ACTION_DELAY = (8, 25)    # jeda sesudah start task, sebelum aksi IG
+CHECK_DELAY = (30, 60)        # jeda sesudah aksi, sebelum api-check/report
+LONG_REST_EVERY = 5           # istirahat panjang tiap N task selesai
+LONG_REST = (300, 600)        # 5-10 menit
+MAX_TASKS_PER_HOUR = 15       # batas keras task selesai per jam
+REST_EVERY = 20
+REST_SECONDS = 30 * 60
+DAILY_TARGET = (50, 80)
 
 UA = ("Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36")
@@ -31,6 +39,142 @@ def log(msg):
     print(line, flush=True)
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+# ---------- Tampilan panel (rich bila ada, fallback ANSI manual) ----------
+try:
+    from rich.console import Console as _RichConsole
+    from rich.panel import Panel as _RichPanel
+    from rich.text import Text as _RichText
+    _console = _RichConsole()
+except Exception:
+    _console = None
+
+_C = {"reset": "\033[0m", "green": "\033[92m", "cyan": "\033[96m",
+      "magenta": "\033[95m", "bold": "\033[1m", "red": "\033[91m",
+      "yellow": "\033[93m"}
+
+def _ansi(code, text):
+    if not sys.stdout.isatty():
+        return text
+    return _C[code] + text + _C["reset"]
+
+WARNING = ("PERINGATAN: jeda panjang mengurangi risiko banned/pembatasan, "
+           "BUKAN jaminan aman. Akun pemilik bot ini sendiri kena "
+           "pembatasan 23 Des 2026. Pakai akun cadangan, jangan akun utama.")
+
+def show_warning():
+    print(_ansi("yellow", WARNING), flush=True)
+
+def countdown(seconds, label):
+    """Tunggu dengan hitung mundur di layar (aman di non-TTY)."""
+    seconds = int(seconds)
+    if seconds <= 0:
+        return
+    log(f"{label}: {seconds} detik...")
+    if not sys.stdout.isatty():
+        time.sleep(seconds)
+        return
+    end = time.time() + seconds
+    while True:
+        left = int(round(end - time.time()))
+        if left <= 0:
+            break
+        m, sec = divmod(left, 60)
+        sys.stdout.write(f"\r\U0001f916 {label}: {m:02d}:{sec:02d}   ")
+        sys.stdout.flush()
+        time.sleep(min(1, max(0.05, end - time.time())))
+    sys.stdout.write("\r" + " " * 60 + "\r")
+    sys.stdout.flush()
+
+_task_times = []
+
+def wait_hourly_limit():
+    """Batas MAX_TASKS_PER_HOUR task selesai per jam berjalan."""
+    now = time.time()
+    _task_times[:] = [t for t in _task_times if now - t < 3600]
+    if len(_task_times) >= MAX_TASKS_PER_HOUR:
+        wait = int(3600 - (now - _task_times[0])) + random.randint(30, 120)
+        countdown(wait, f"Batas {MAX_TASKS_PER_HOUR} task/jam tercapai, istirahat")
+
+def mark_task_done(done_count):
+    _task_times.append(time.time())
+    if done_count and done_count % LONG_REST_EVERY == 0:
+        countdown(random.randint(*LONG_REST),
+                  f"Istirahat panjang sesudah {done_count} task")
+
+def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
+                    account="-", wait="-", action_label="Auto Instagram",
+                    ok=None, detail_label="Following", detail_value="-",
+                    user_id=None):
+    """Panel per task ala screenshot: bingkai hijau, pohon cabang."""
+    hasil = ("\u2714 BERHASIL" if ok else "\u2718 GAGAL") if ok is not None else "-"
+    rows = [
+        ("head", "\u2714 TASK BERHASIL DIAMBIL"),
+        ("kv", "Tugas", tugas),
+        ("kv", "Reward", str(reward)),
+        ("kv", "Link", link or "-"),
+        ("kv", "Username", ("@" + username.lstrip("@")) if username else "-"),
+        ("sub", "API Check"),
+        ("kv2", "Status", str(status)),
+        ("kv2", "Eligible", str(eligible)),
+        ("kv2", "Account", str(account)),
+        ("kv2", "Wait", str(wait)),
+        ("sub2", "\U0001f916 " + action_label),
+        ("result", hasil),
+        ("kv2", detail_label, str(detail_value)),
+    ]
+    if user_id:
+        rows.append(("kv2", "User ID", str(user_id)))
+    if _console is not None:
+        t = _RichText()
+        for kind, *v in rows:
+            if kind == "head":
+                t.append(v[0] + "\n", style="bold green")
+            elif kind == "kv":
+                t.append("\u251c\u2500 ", style="green")
+                t.append(f"{v[0]:<9}", style="cyan")
+                t.append(f" {v[1]}\n")
+            elif kind == "sub":
+                t.append("\u251c\u2500 ", style="green")
+                t.append(v[0] + "\n", style="bold cyan")
+            elif kind == "kv2":
+                t.append("\u2502  \u251c\u2500 ", style="green")
+                t.append(f"{v[0]:<9}", style="cyan")
+                t.append(f": {v[1]}\n")
+            elif kind == "sub2":
+                t.append("\u251c\u2500 ", style="green")
+                t.append(v[0] + "\n", style="bold magenta")
+            elif kind == "result":
+                t.append("\u2502  \u251c\u2500 ", style="green")
+                t.append(v[0] + "\n",
+                         style="bold green" if ok else "bold red")
+        _console.print(_RichPanel(t, title="[bold cyan]PR.SOCIAL[/bold cyan]",
+                                  border_style="green", expand=False))
+        return
+    # Fallback ANSI manual
+    lines = []
+    for kind, *v in rows:
+        if kind == "head":
+            lines.append(_ansi("bold", _ansi("green", v[0])))
+        elif kind == "kv":
+            lines.append("\u251c\u2500 " + _ansi("cyan", f"{v[0]:<9}") + f" {v[1]}")
+        elif kind == "sub":
+            lines.append("\u251c\u2500 " + _ansi("bold", _ansi("cyan", v[0])))
+        elif kind == "kv2":
+            lines.append("\u2502  \u251c\u2500 " + _ansi("cyan", f"{v[0]:<9}") + f": {v[1]}")
+        elif kind == "sub2":
+            lines.append("\u251c\u2500 " + _ansi("bold", _ansi("magenta", v[0])))
+        elif kind == "result":
+            lines.append("\u2502  \u251c\u2500 " +
+                         _ansi("bold", _ansi("green" if ok else "red", v[0])))
+    width = max(len(re.sub(r"\033\[[0-9;]*m", "", x)) for x in lines) + 2
+    title = " PR.SOCIAL "
+    top = "\u250c\u2500" + title + "\u2500" * max(0, width - len(title) - 1) + "\u2510"
+    print(_ansi("green", top))
+    for x in lines:
+        print(_ansi("green", "\u2502 ") + x)
+    print(_ansi("green", "\u2514" + "\u2500" * width + "\u2518"), flush=True)
 
 
 def load_cookies(path):
@@ -103,6 +247,7 @@ class Instagram:
         self.s = session_with(cookies, "https://www.instagram.com/", ua)
         self.csrf = cookies.get("csrftoken", "")
         self.user_id = cookies.get("ds_user_id", "")
+        self.last_uid = None
 
     def _headers(self):
         return {"X-CSRFToken": self.csrf, "X-IG-App-ID": "936619743392459",
@@ -145,9 +290,11 @@ class Instagram:
         return f"GAGAL {first}"
 
     def _guard(self, r):
+        if r.status_code == 429:
+            raise Shield("HTTP 429 rate-limit")
         body = r.text[:2000]
         for sig in ("feedback_required", "checkpoint_required",
-                    "action blocked", "challenge_required"):
+                    "action blocked", "challenge_required", "spam"):
             if sig in body:
                 raise Shield(sig)
         return r
@@ -163,6 +310,7 @@ class Instagram:
 
     def follow(self, username):
         uid = self.user_id_of(username)
+        self.last_uid = uid
         r = self._guard(self.s.post(
             f"https://www.instagram.com/api/v1/friendships/create/{uid}/",
             headers=self._headers(), timeout=30))
@@ -405,8 +553,10 @@ def run_cookie_mode(cfg, max_tasks):
                       "https://pr.social/tasks", ua)
     ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
     username = cfg.get("ig_username")
+    show_warning()
     done, seen = 0, set()
     while done < max_tasks:
+        wait_hourly_limit()
         r = pr.get("https://pr.social/tasks", timeout=30)
         m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
         if not m:
@@ -425,11 +575,12 @@ def run_cookie_mode(cfg, max_tasks):
         task = rows[0]
         seen.add(task["id"])
         log(f"Task {task['action']} reward ${task.get('reward')} id {task['id']}")
+        countdown(random.randint(5, 15), "Jeda sebelum ambil task")
         body = {"social_account_id": acct["id"]} if acct else {}
         start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start", json=body, timeout=30)
         log(f"Start HTTP {start.status_code}: {start.text[:400]}")
         if start.status_code != 200:
-            time.sleep(random.randint(5, 12))
+            countdown(random.randint(30, 90), "Start gagal, jeda sebelum task berikutnya")
             continue
         try:
             detail = start.json()
@@ -439,6 +590,8 @@ def run_cookie_mode(cfg, max_tasks):
         urls = re.findall(r'https?://(?:www\.)?instagram\.com/[^"\s]+', blob)
         target = task.get("target") or (urls[0] if urls else "")
         log(f"Target: {target}")
+        countdown(random.randint(*PRE_ACTION_DELAY),
+                  "Jeda manusiawi sebelum aksi Instagram")
         ok = False
         try:
             if "follow" in task["action"]:
@@ -457,19 +610,32 @@ def run_cookie_mode(cfg, max_tasks):
             pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
             return
         log(f"Eksekusi IG: {'OK' if ok else 'GAGAL'}")
+        act = task["action"]
+        show_task_panel(
+            tugas=f"Instagram {act.capitalize()}",
+            reward=task.get("reward"), link=target,
+            username=(target.rstrip("/").split("/")[-1] if target else "-"),
+            status="queued" if ok else "gagal",
+            eligible=bool(ok), account=username or "-",
+            wait="60 menit",
+            action_label=f"Auto {act.capitalize()} Instagram",
+            ok=ok,
+            detail_label="Following" if act == "follow" else ("Liked" if act == "like" else "Commented"),
+            detail_value=bool(ok),
+            user_id=getattr(ig, "last_uid", None) if act == "follow" else None)
         if not ok:
             pr.post(f"https://pr.social/api/tasks/{task['id']}/cancel", json={}, timeout=30)
+            countdown(random.randint(*DELAYS.get(act, (60, 120))),
+                      "Jeda antar task")
             continue
-        delay = random.randint(20, 40)
-        log(f"Tunggu {delay} detik sebelum check...")
-        time.sleep(delay)
+        countdown(random.randint(*CHECK_DELAY), "Tunggu sebelum check")
         check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check", json={}, timeout=30)
         log(f"Check HTTP {check.status_code}: {check.text[:400]}")
         done += 1
+        mark_task_done(done)
         if done < max_tasks:
-            rest = random.randint(55, 85)
-            log(f"Jeda antar task {rest} detik...")
-            time.sleep(rest)
+            countdown(random.randint(*DELAYS.get(act, (60, 120))),
+                      "Jeda antar task")
     log(f"Mode cookie selesai. Task dikerjakan: {done}")
 
 
@@ -540,9 +706,22 @@ def main():
                     help="isi token, username, cookie satu per satu")
     ap.add_argument("--live", action="store_true",
                     help="eksekusi beneran (default dry-run)")
+    ap.add_argument("--demo-panel", action="store_true",
+                    help="demo tampilan panel dengan data contoh (dry)")
     ap.add_argument("--max-tasks", type=int, default=0,
                     help="batasi jumlah task (buat test, mis. 3)")
     args = ap.parse_args()
+    if args.demo_panel:
+        show_warning()
+        show_task_panel(tugas="Instagram Follow", reward=0.0019,
+                        link="https://www.instagram.com/contoh/",
+                        username="contoh", status="queued", eligible=True,
+                        account="akun_cadangan", wait="60 menit",
+                        action_label="Auto Follow Instagram", ok=True,
+                        detail_label="Following", detail_value=True,
+                        user_id=1234567890)
+        countdown(2, "Demo hitung mundur")
+        return
     if os.environ.get('PRBOT_LICENSE') == '1' and not check_license():
         input("Enter untuk keluar...")
         return
@@ -559,7 +738,7 @@ def main():
             return
         if pilih in ("2", "3"):
             cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
-            run_cookie_mode(cfg, 3 if pilih == "2" else 0)
+            run_cookie_mode(cfg, 3 if pilih == "2" else 9999)
             input("Selesai. Enter untuk keluar...")
             return
         print("Pilihan tidak dikenal.")
@@ -639,11 +818,13 @@ def main():
                 time.sleep(20)
                 log(f"Status confirm sesudah like: {api.confirm_state(username)}")
 
+    show_warning()
     target = args.max_tasks or random.randint(cfg.get("daily_target_min", 50),
                             cfg.get("daily_target_max", 80))
     done = 0
     log(f"Target hari ini: {target} task")
     while done < target:
+        wait_hourly_limit()
         progressed = False
         for svc in svcs:
             if done >= target:
@@ -652,11 +833,13 @@ def main():
                 got = api.get_orders(svc["service_id"], count=1)
             except RuntimeError as e:
                 log(str(e))
-                time.sleep(60)
+                countdown(60, "Jeda sesudah error API")
                 continue
             for order in got.get("orders", []):
                 kind = svc["action"]
                 tgt = target_username(order.get("url", ""))
+                countdown(random.randint(*PRE_ACTION_DELAY),
+                          "Jeda manusiawi sebelum aksi Instagram")
                 try:
                     if kind == "follow" and tgt:
                         ok = ig.follow(tgt)
@@ -669,16 +852,40 @@ def main():
                     log(f"SHIELD: Instagram memberi sinyal {e}. Berhenti total.")
                     return
                 if ok:
+                    countdown(random.randint(*CHECK_DELAY),
+                              "Tunggu sebelum report")
                     res = api.report(order["order_id"], order["account"])
                     done += 1
                     progressed = True
                     log(f"[{done}/{target}] {kind} @{tgt} "
                         f"+${order.get('reward')} report={res.get('settled')}")
-                lo, hi = DELAYS.get(kind, (30, 60))
-                time.sleep(random.uniform(lo, hi))
+                    show_task_panel(
+                        tugas=f"Instagram {kind.capitalize()}",
+                        reward=order.get("reward"), link=order.get("url"),
+                        username=tgt or "-", status="queued",
+                        eligible=True, account=username, wait="60 menit",
+                        action_label=f"Auto {kind.capitalize()} Instagram",
+                        ok=True,
+                        detail_label="Following" if kind == "follow" else "Liked",
+                        detail_value=True,
+                        user_id=getattr(ig, "last_uid", None) if kind == "follow" else None)
+                    mark_task_done(done)
+                else:
+                    show_task_panel(
+                        tugas=f"Instagram {kind.capitalize()}",
+                        reward=order.get("reward"), link=order.get("url"),
+                        username=tgt or "-", status="gagal",
+                        eligible=False, account=username, wait="-",
+                        action_label=f"Auto {kind.capitalize()} Instagram",
+                        ok=False,
+                        detail_label="Following" if kind == "follow" else "Liked",
+                        detail_value=False)
+                if done < target:
+                    countdown(random.randint(*DELAYS.get(kind, (60, 120))),
+                              "Jeda antar task")
                 if done and done % REST_EVERY == 0 and done < target:
-                    log(f"Istirahat {REST_SECONDS//60} menit setelah {done} task.")
-                    time.sleep(REST_SECONDS)
+                    countdown(REST_SECONDS,
+                              f"Istirahat sesudah {done} task")
         if not progressed:
             log("Tidak ada order yang bisa dikerjakan. Berhenti.")
             break
