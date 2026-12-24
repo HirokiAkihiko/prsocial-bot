@@ -9,3 +9,5 @@ license.txt*
 daily_state.json
 error.log
 prsocial-log-*.txt
+accounts/
+daily_state_*.json
