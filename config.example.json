@@ -16,5 +16,6 @@
   "action_min": 20,
   "action_max": 30,
   "between_tasks": 25
- }
+ },
+ "send_logs": true
 }
