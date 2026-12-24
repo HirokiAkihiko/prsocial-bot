@@ -22,7 +22,8 @@ pr.social pakai ekstensi Get cookies.txt LOCALLY, taruh file .txt
 hasilnya (mis. `www.instagram.com_cookies.txt`) di folder yang sama
 dengan EXE, buka EXE, pilih menu setup, lalu tekan Enter saat file-nya
 ditawarkan. Bot menyalin isinya ke `ig_cookies.txt`/`pr_cookies.txt`.
-Tempel manual tetap bisa: ketik `tempel` saat ditanya.
+Atau tarik (drag) file cookie .txt ke jendela CMD saat ditanya cookie,
+lalu tekan Enter. Tempel manual tetap bisa: ketik `tempel` saat ditanya.
 
 ## Jalanin di Termux
 
