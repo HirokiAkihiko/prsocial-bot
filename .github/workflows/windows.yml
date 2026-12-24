@@ -14,11 +14,26 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install requests rich pyinstaller
+      # curl_cffi opsional (TLS impersonation fingerprint).
+      # Gagal install tidak boleh menggagalkan build: bot
+      # fallback ke requests biasa saat library tidak ada.
+      - name: Install curl_cffi (opsional)
+        continue-on-error: true
+        run: pip install curl_cffi
       - name: Set license mode
         shell: pwsh
         run: |
           (Get-Content bot.py) -replace "os.environ.get\('PRBOT_LICENSE'\) == '1'", "True" | Set-Content bot_licensed.py
-      - run: pyinstaller --onefile --console --name prsocial-bot bot_licensed.py
+      - name: Build EXE
+        shell: pwsh
+        run: |
+          python -c "import curl_cffi"
+          if ($LASTEXITCODE -eq 0) {
+            pyinstaller --onefile --console --name prsocial-bot --collect-all curl_cffi bot_licensed.py
+          } else {
+            Write-Host "curl_cffi tidak tersedia, build tanpa TLS impersonation"
+            pyinstaller --onefile --console --name prsocial-bot bot_licensed.py
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: prsocial-bot-exe
