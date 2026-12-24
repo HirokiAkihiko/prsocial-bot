@@ -180,3 +180,14 @@ kalau cookie pernah terekspos, lalu ambil cookie fresh.
   action blocked dan 429 berulang. Badan respons HTML tidak masuk
   panel/log mentah, diringkas satu baris (mis. "HTTP 404 halaman
   tidak ditemukan"), panel tetap rapi walau status panjang.
+- Ambil daftar task (exe-v18): halaman /tasks diambil dengan
+  header navigasi browser dan Accept-Encoding yang benar-benar
+  bisa di-decode sesi (tidak mengiklankan brotli tanpa decoder,
+  sebab badan terkompresi tak terbaca membuat cab-data hilang
+  sesekali walau status 200). Bila data belum terbaca, dicoba
+  ulang beberapa kali termasuk varian URL /tasks/ dan
+  /tasks?page=1, parser cadangan membaca script JSON lain,
+  atribut data-page, dan window state. Halaman login (cookie
+  pr.social mati) dibedakan dari halaman task tanpa data.
+  Kegagalan mencatat diagnostik tersensor (status, ukuran badan,
+  encoding, judul, tanda login, potongan awal) ke log server.
