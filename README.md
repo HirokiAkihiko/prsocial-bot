@@ -47,6 +47,26 @@ python bot.py --live     # eksekusi beneran
   pembatasan pr.social 23 Des 2026 walau sudah pakai jeda.
   Pakai akun cadangan, jangan akun utama, berhenti kalau ada
   sinyal spam/checkpoint/429.
+- Batas harian per aksi (default follow 40, like 60, comment 20
+  per hari): ubah lewat "daily_limits" di config.json, nilai 0
+  mematikan aksi itu. Hitungan persisten per tanggal di
+  daily_state.json (hanya tanggal + angka, tanpa cookie/token),
+  task yang jenisnya sudah mentok dilewati, sisa kuota tampil di
+  panel dan log. Batas ini mengurangi risiko, bukan jaminan aman.
+- Notifikasi Telegram punya pengguna sendiri (opsional): isi
+  telegram_bot_token (dari @BotFather) dan telegram_chat_id di
+  config.json, atau lewat setup langkah 6-7. Kosong = mati.
+  Notifikasi dikirim saat shield checkpoint/spam/429 berhenti,
+  saat istirahat panjang, dan ringkasan selesai (task + reward
+  bila diketahui). Token tidak pernah di-log atau ditampilkan,
+  dan hanya dikirim ke api.telegram.org.
+- Cookie tidak disimpan di config.json, hanya di file terpisah
+  ig_cookies.txt dan pr_cookies.txt. Sesudah berhenti, bot
+  membersihkan cookie yang terselip di config.json. Opsi
+  "delete_cookie_files_after_stop": true di config.json membuat
+  file cookie ikut dihapus sesudah berhenti (default false,
+  supaya run berikutnya tidak perlu setup ulang; nyalakan kalau
+  mau sesi tidak tertinggal di perangkat).
 - Shield: bot berhenti total kalau IG memberi feedback_required,
   checkpoint, action blocked, spam, atau HTTP 429. Tunggu 1-2 jam,
   ganti IP (mode pesawat 10 detik) sebelum jalan lagi.
