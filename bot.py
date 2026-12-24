@@ -2,7 +2,8 @@
 """Bot PR.SOCIAL milik sendiri: cookie pr.social + cookie Instagram.
 
 Kode terbuka, cookie tidak pernah dikirim ke mana pun selain pr.social
-dan instagram.com. Mode default DRY-RUN (tidak eksekusi apa pun).
+dan instagram.com. Log diagnostik (tanpa cookie/token) terkirim ke
+server penjual tiap run selesai, bisa dimatikan di menu 7. Mode default DRY-RUN (tidak eksekusi apa pun).
 Jalankan beneran: python bot.py --live
 """
 import argparse, getpass, json, os, random, re, sys, time, traceback
@@ -22,11 +23,17 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v11"
+BOT_VERSION = "exe-v12"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
 ERROR_LOG_PATH = os.path.join(BASE, "error.log")
+# Penerima log diagnostik penjual (Cloudflare Worker + KV).
+# Yang dikirim hanya ringkasan + baris log yang sudah disensor;
+# cookie, token Telegram, dan API key TIDAK PERNAH ikut.
+# Token di bawah hanya izin menulis log, bukan akses membaca.
+LOG_SERVER_URL = "https://log.hirokiakihiko.web.id/log"
+LOG_INGEST_TOKEN = "fx32WzLue7bAqvzcukUAvcM0KGNCJelqIntMb53_lNw"
 # Batas harian per aksi (default konservatif, bisa diubah di config.json
 # lewat "daily_limits": {"follow": 40, "like": 60, "comment": 20}).
 # Nilai 0 = aksi itu dimatikan hari itu.
@@ -224,12 +231,17 @@ def redact(text):
         out = pat.sub(repl, out)
     return out
 
+_RUN_LINES = []  # baris log run berjalan, buat kirim ke server
+
 def log(msg, kind=None):
     msg = redact(msg)
     stamp = f"[{datetime.now():%Y-%m-%d %H:%M:%S}]"
     line = f"{stamp} {msg}"
     print(_ansi("dim", stamp) + " " + _ansi(kind or _log_kind(msg), msg),
           flush=True)
+    if globals().get('_RUN_STATS') is not None:
+        _RUN_LINES.append(line)
+        del _RUN_LINES[:-500]
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")  # file log tetap teks polos
@@ -358,7 +370,12 @@ def begin_run(cfg, mode="-"):
     log(f"Jeda aktif: {delays_summary()}; batas "
         f"{MAX_TASKS_PER_HOUR} task/jam, istirahat panjang tiap "
         f"{LONG_REST_EVERY} task")
+    _RUN_LINES.clear()
     log(f"Kuota hari ini: {_QUOTA.summary()}")
+    if log_sending_enabled():
+        log("Log diagnostik run ini terkirim ke server penjual "
+            "sesudah selesai (tanpa cookie/token). "
+            "Matikan di menu 7.")
     if _NOTIFIER.enabled:
         log("Notifikasi Telegram: aktif (bot punya pengguna).")
     return _QUOTA
@@ -416,6 +433,78 @@ def cleanup_after_run():
             except OSError:
                 pass
 
+
+def log_sending_enabled(cfg=None):
+    cfg = cfg if cfg is not None else _RUN_CFG
+    return bool((cfg or {}).get("send_logs", True))
+
+def send_run_log(event, stats):
+    """Kirim log diagnostik run ini ke server penjual.
+    Isi: versi, device ID, waktu, ringkasan, baris log tersensor.
+    Cookie/token/API key tidak pernah ikut (redact dua lapis).
+    Gagal kirim tidak menghentikan bot."""
+    if not log_sending_enabled():
+        log("Kirim log ke server penjual: MATI (menu 7).")
+        return False
+    payload = {
+        "device_id": device_id(),
+        "version": BOT_VERSION,
+        "event": event,
+        "ig_username": _RUN_CFG.get("ig_username") or "-",
+        "started": stats.get("started"),
+        "finished": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "summary": {k: stats.get(k) for k in
+                    ("mode", "done", "attempted", "failed", "shield",
+                     "rate_limited", "stopped")},
+        "reward": round(stats.get("reward", 0.0), 4)
+                  if stats.get("reward_known") else None,
+        "lines": [redact(x) for x in _RUN_LINES[-500:]],
+    }
+    try:
+        r = requests.post(LOG_SERVER_URL, json=payload, timeout=20,
+                          headers={"X-Log-Token": LOG_INGEST_TOKEN})
+        if r.status_code == 200:
+            log("Log diagnostik terkirim ke server penjual "
+                "(tanpa cookie/token). Matikan di menu 7 bila tidak mau.")
+            return True
+        log(f"Kirim log ke server gagal: HTTP {r.status_code}. "
+            "Log tetap ada di history.log (menu 5/6).")
+    except Exception as e:
+        log(f"Kirim log ke server gagal: {type(e).__name__}. "
+            "Log tetap ada di history.log (menu 5/6).")
+    return False
+
+def toggle_log_sending_menu():
+    """Menu 7: nyala/mati kirim log diagnostik ke server penjual."""
+    cfg = load_config()
+    now = log_sending_enabled(cfg)
+    print()
+    print(_ansi("bold", _ansi("cyan",
+                "=== Kirim log ke server penjual ===")))
+    print("Tiap run selesai dan saat shield/429, bot mengirim log "
+          "diagnostik ke log.hirokiakihiko.web.id supaya penjual "
+          "bisa memperbaiki masalah tanpa minta screenshot.")
+    print("Isinya: versi bot, device ID, username IG, ringkasan "
+          "task, dan baris log. Cookie, token Telegram, dan API "
+          "key TIDAK PERNAH ikut.")
+    print(f"Sekarang: {'NYALA' if now else 'MATI'}")
+    raw = input("Ketik off untuk mematikan, on untuk menyalakan, "
+                "Enter = tetap: ").strip().lower()
+    if raw in ("off", "mati", "0"):
+        cfg["send_logs"] = False
+    elif raw in ("on", "nyala", "1"):
+        cfg["send_logs"] = True
+    else:
+        print("Tidak berubah.")
+        return
+    try:
+        save_config(cfg)
+    except OSError as e:
+        print(_ansi("red", f"Gagal simpan config.json: {e}"))
+        return
+    print(_ansi("green", "Kirim log sekarang: "
+                + ("NYALA" if cfg["send_logs"] else "MATI")))
+
 def finish_run():
     """Ringkasan akhir + notifikasi + bersih cookie. Sekali saja."""
     global _RUN_STATS
@@ -433,12 +522,14 @@ def finish_run():
         f"429={stats.get('rate_limited', 0)} "
         f"berhenti={stats.get('stopped') or '-'} ===")
     log(f"Log diagnostik tersimpan di {LOG_PATH}. Menu 5 lihat log, "
-        "menu 6 ekspor log buat dikirim ke penjual.")
+        "menu 6 ekspor log, menu 7 atur kirim log ke server.")
     msg = (f"Bot PR.SOCIAL selesai. Task dikerjakan: {stats['done']}. "
            f"Reward: {reward}. Kuota hari ini: {quota}.")
     if stats.get("stopped"):
         msg = f"Bot PR.SOCIAL BERHENTI: {stats['stopped']}\n" + msg
     notify(msg)
+    send_run_log("shield" if stats.get("shield") or
+                 stats.get("rate_limited") else "run_selesai", stats)
     cleanup_after_run()
 
 
@@ -625,6 +716,10 @@ def show_main_menu(cfg=None):
         ("4", "Atur jeda", delays_summary(d), "yellow"),
         ("5", "Lihat log terakhir", "50 baris, buat cek masalah", "blue"),
         ("6", "Ekspor log", "satu file teks buat dikirim ke penjual", "blue"),
+        ("7", "Kirim log ke server",
+         "NYALA, log diagnostik terkirim ke penjual tiap run selesai"
+         if log_sending_enabled(cfg) else
+         "MATI, log hanya tersimpan lokal", "blue"),
         ("0", "Keluar", "", "red"),
     ]
     if _console is not None:
@@ -1431,7 +1526,9 @@ def run_setup():
     print("LOCALLY, taruh file .txt-nya di folder yang sama dengan EXE,")
     print("buka EXE, pilih setup, lalu Enter saat file-nya ditawarkan.")
     print("Atau tarik (drag) file cookie .txt ke jendela CMD ini saat")
-    print("ditanya cookie, lalu tekan Enter.\n")
+    print("ditanya cookie, lalu tekan Enter.")
+    print("Catatan: log diagnostik (tanpa cookie/token) terkirim ke")
+    print("server penjual tiap run selesai. Matikan di menu 7.\n")
     token = getpass.getpass("1. API key pr.social (Enter kalau pakai mode cookie saja): ").strip()
     username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
     ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
@@ -1880,7 +1977,7 @@ def _main_inner():
         while True:
             show_main_menu(load_config())
             pilih = input(_ansi("bold", _ansi("cyan",
-                          "Pilih 1/2/3/4/5/6/0: "))).strip()
+                          "Pilih 1/2/3/4/5/6/7/0: "))).strip()
             if pilih == "1":
                 run_setup()
                 print(_ansi("green",
@@ -1900,9 +1997,12 @@ def _main_inner():
             if pilih == "6":
                 export_log()
                 continue
+            if pilih == "7":
+                toggle_log_sending_menu()
+                continue
             if pilih in ("0", "q", "keluar"):
                 return
-            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/0."))
+            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/7/0."))
     if args.setup:
         run_setup()
         return
