@@ -23,7 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v12"
+BOT_VERSION = "exe-v13"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -38,6 +38,11 @@ LOG_INGEST_TOKEN = "fx32WzLue7bAqvzcukUAvcM0KGNCJelqIntMb53_lNw"
 # lewat "daily_limits": {"follow": 40, "like": 60, "comment": 20}).
 # Nilai 0 = aksi itu dimatikan hari itu.
 DEFAULT_DAILY_LIMITS = {"follow": 40, "like": 60, "comment": 20}
+# Pilihan jenis task (menu 8): default like + follow nyala,
+# comment mati. Comment lebih mencolok dan reward-nya tidak
+# sebanding risiko; pengguna bisa menyalakannya sendiri.
+DEFAULT_TASK_TYPES = {"follow": True, "like": True, "comment": False}
+TASK_ACTIONS = ("follow", "like", "comment")
 
 # Jeda default (detik) sesuai permintaan pemilik 24 Des 2026:
 # sebelum aksi IG dan sebelum check/report acak 20-30, antar task 25,
@@ -161,6 +166,190 @@ def save_config(cfg):
     except OSError:
         pass
 
+
+# ---------- Pilihan task + multi akun ----------
+def _as_bool(v, default=False):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        low=v.strip().lower()
+        if low in ("1","true","on","nyala","ya","yes"): return True
+        if low in ("0","false","off","mati","tidak","no"): return False
+    return default
+
+def get_task_types(cfg=None):
+    """Jenis task aktif dari config. Bentuk diterima:
+    "task_types": {"follow": true, "like": true, "comment": false},
+    "task_types": ["follow","like"], atau kunci datar task_follow dst.
+    Default follow+like nyala, comment mati."""
+    cfg=cfg or {}
+    types=dict(DEFAULT_TASK_TYPES)
+    raw=cfg.get("task_types")
+    if isinstance(raw, dict):
+        for k in TASK_ACTIONS:
+            if k in raw: types[k]=_as_bool(raw[k], types[k])
+    elif isinstance(raw, (list, tuple, set)):
+        enabled={str(x).strip().lower() for x in raw}
+        types={k:(k in enabled) for k in TASK_ACTIONS}
+    for k in TASK_ACTIONS:
+        for key in (f"task_{k}", f"task_type_{k}", f"enable_{k}"):
+            if key in cfg: types[k]=_as_bool(cfg[key], types[k])
+    return types
+
+def enabled_task_actions(cfg=None):
+    types=get_task_types(cfg)
+    return [k for k in TASK_ACTIONS if types.get(k)]
+
+def task_types_summary(cfg=None):
+    types=get_task_types(cfg)
+    return ", ".join(f"{k} {'NYALA' if types[k] else 'mati'}"
+                     for k in TASK_ACTIONS)
+
+def _account_slug(value):
+    slug=re.sub(r"[^A-Za-z0-9_.-]+","-",str(value or "akun").strip().lstrip("@"))
+    slug=slug.strip(".-_") or "akun"
+    return slug[:64]
+
+def _profile_key(profile):
+    return _account_slug((profile or {}).get("ig_username")
+                         or (profile or {}).get("label") or "akun")
+
+def _normalize_profile(raw, cfg=None):
+    if not isinstance(raw, dict): return None
+    username=str(raw.get("ig_username") or raw.get("username") or "").strip().lstrip("@")
+    label=str(raw.get("label") or raw.get("name") or username).strip()
+    if not username and not label: return None
+    slug=_account_slug(username or label)
+    prof=dict(raw)
+    prof.update({
+        "label": label or username,
+        "ig_username": username,
+        "api_token": str(raw.get("api_token") or ""),
+        "ig_cookie_file": str(raw.get("ig_cookie_file")
+                              or f"accounts/{slug}/ig_cookies.txt"),
+        "pr_cookie_file": str(raw.get("pr_cookie_file")
+                              or f"accounts/{slug}/pr_cookies.txt"),
+        "user_agent": str(raw.get("user_agent") or ""),
+    })
+    return prof
+
+def ensure_accounts(cfg):
+    """Daftar profil akun dari config, migrasi config lama satu akun.
+    Profil lama tetap memakai ig_cookies.txt/pr_cookies.txt yang ada,
+    jadi client lama tidak perlu setup ulang."""
+    cfg=cfg if isinstance(cfg, dict) else {}
+    profiles=[]; seen=set()
+    raw_accounts=cfg.get("accounts")
+    if isinstance(raw_accounts, list):
+        for raw in raw_accounts:
+            prof=_normalize_profile(raw, cfg)
+            if not prof: continue
+            key=_profile_key(prof).lower()
+            if key in seen: continue
+            seen.add(key); profiles.append(prof)
+    if not profiles and (cfg.get("ig_username") or cfg.get("api_token")
+                         or cfg.get("ig_cookie_file")):
+        username=str(cfg.get("ig_username") or "").strip().lstrip("@")
+        ua=(cfg.get("user_agents") or {}).get(username) or cfg.get("user_agent") or ""
+        profiles=[_normalize_profile({
+            "label": username or "Akun utama",
+            "ig_username": username,
+            "api_token": cfg.get("api_token") or "",
+            "ig_cookie_file": cfg.get("ig_cookie_file") or "ig_cookies.txt",
+            "pr_cookie_file": cfg.get("pr_cookie_file") or "pr_cookies.txt",
+            "user_agent": ua,
+        }, cfg)]
+    cfg["accounts"]=profiles
+    active=str(cfg.get("active_account") or "").strip()
+    keys=[_profile_key(p) for p in profiles]
+    if profiles and active not in keys:
+        # active_account boleh username/label; samakan ke slug profil.
+        match=next((p for p in profiles
+                    if active.lower() in (str(p.get("ig_username","")).lower(),
+                                          str(p.get("label","")).lower())), None)
+        cfg["active_account"]=_profile_key(match or profiles[0])
+    elif not profiles:
+        cfg["active_account"]=""
+    return profiles
+
+def find_account(cfg, selector=None):
+    profiles=ensure_accounts(cfg)
+    if not profiles: return None
+    if selector is None or str(selector).strip()=="":
+        selector=cfg.get("active_account")
+    sel=str(selector).strip().lstrip("@")
+    if sel.isdigit():
+        idx=int(sel)-1
+        if 0 <= idx < len(profiles): return profiles[idx]
+    low=sel.lower()
+    for prof in profiles:
+        if low in (_profile_key(prof).lower(),
+                   str(prof.get("ig_username","")).lower(),
+                   str(prof.get("label","")).lower()):
+            return prof
+    return None
+
+def mirror_active_account(cfg, profile):
+    """Cerminkan profil aktif ke kunci lama config supaya jalur lama
+    dan client lama tetap konsisten."""
+    if not profile: return cfg
+    cfg["active_account"]=_profile_key(profile)
+    cfg["ig_username"]=profile.get("ig_username") or ""
+    cfg["api_token"]=profile.get("api_token") or ""
+    cfg["ig_cookie_file"]=profile.get("ig_cookie_file") or "ig_cookies.txt"
+    cfg["pr_cookie_file"]=profile.get("pr_cookie_file") or "pr_cookies.txt"
+    if profile.get("user_agent"):
+        cfg["user_agent"]=profile["user_agent"]
+        cfg.setdefault("user_agents", {})[profile.get("ig_username") or _profile_key(profile)]=profile["user_agent"]
+    return cfg
+
+def resolve_account_config(cfg=None, selector=None, make_active=False):
+    """Config efektif untuk satu akun: pengaturan global (jeda, batas,
+    pilihan task, Telegram, kirim log) + profil akun terpilih."""
+    base=dict(cfg if isinstance(cfg, dict) else load_config())
+    profiles=ensure_accounts(base)
+    profile=find_account(base, selector)
+    effective=dict(base)
+    if profile:
+        for k in ("ig_username","api_token","ig_cookie_file",
+                  "pr_cookie_file","user_agent"):
+            if profile.get(k) not in (None, ""):
+                effective[k]=profile[k]
+        # Override per akun bila memang diisi di profil.
+        for k in ("daily_limits","task_types","delays"):
+            if k in profile: effective[k]=profile[k]
+        effective["_account_key"]=_profile_key(profile)
+        effective["_account_label"]=profile.get("label") or profile.get("ig_username") or "-"
+        effective["_account_profile"]=profile
+        if make_active:
+            mirror_active_account(base, profile)
+            try: save_config(base)
+            except OSError: pass
+            effective["accounts"]=base.get("accounts", profiles)
+            effective["active_account"]=base.get("active_account")
+    else:
+        effective.setdefault("ig_cookie_file","ig_cookies.txt")
+        effective.setdefault("pr_cookie_file","pr_cookies.txt")
+        effective["_account_key"]=_account_slug(effective.get("ig_username") or "akun")
+        effective["_account_label"]=effective.get("ig_username") or "-"
+    return effective
+
+def account_state_path(cfg=None):
+    key=_account_slug((cfg or {}).get("_account_key")
+                      or (cfg or {}).get("ig_username") or "akun")
+    return os.path.join(BASE, f"daily_state_{key}.json")
+
+def _safe_base_path(name):
+    raw=str(name or "")
+    path=raw if os.path.isabs(raw) else os.path.join(BASE, raw)
+    path=os.path.normpath(path)
+    base=os.path.normpath(BASE)
+    if path != base and not path.startswith(base+os.sep):
+        return os.path.join(BASE, os.path.basename(raw))
+    return path
+
 UA = ("Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36")
 
@@ -273,24 +462,36 @@ class DailyQuota:
     """Hitungan aksi per tanggal, persisten di daily_state.json.
     File state hanya berisi tanggal + angka, tidak ada cookie/token."""
     def __init__(self, cfg):
+        self.cfg = cfg or {}
         self.limits = _daily_limits(cfg)
+        self.account = _account_slug(self.cfg.get("_account_key")
+                                     or self.cfg.get("ig_username") or "akun")
+        self.state_path = account_state_path(self.cfg)
         self.today = datetime.now().strftime("%Y-%m-%d")
         self.counts = {k: 0 for k in self.limits}
-        try:
-            data = json.load(open(STATE_PATH, encoding="utf-8"))
-            if data.get("date") == self.today:
-                for k in self.counts:
-                    self.counts[k] = max(0, int(data.get("counts", {}).get(k, 0)))
-        except Exception:
-            pass
+        # Migrasi: file per akun belum ada, baca daily_state.json lama
+        # sekali supaya kuota client lama tidak reset di tengah hari.
+        candidates = [self.state_path]
+        if STATE_PATH not in candidates:
+            candidates.append(STATE_PATH)
+        for path in candidates:
+            try:
+                data = json.load(open(path, encoding="utf-8"))
+                if data.get("date") == self.today:
+                    for k in self.counts:
+                        self.counts[k] = max(0, int(data.get("counts", {}).get(k, 0)))
+                    break
+            except Exception:
+                continue
         self._save()
 
     def _save(self):
         try:
-            with open(STATE_PATH, "w", encoding="utf-8") as f:
-                json.dump({"date": self.today, "counts": self.counts,
+            with open(self.state_path, "w", encoding="utf-8") as f:
+                json.dump({"date": self.today, "account": self.account,
+                           "counts": self.counts,
                            "limits": self.limits}, f, indent=1)
-            os.chmod(STATE_PATH, 0o600)
+            os.chmod(self.state_path, 0o600)
         except OSError:
             pass
 
@@ -367,6 +568,8 @@ def begin_run(cfg, mode="-"):
     # tanpa cookie/token. File: history.log di folder EXE.
     log(f"=== RUN MULAI versi={BOT_VERSION} mode={mode} "
         f"akun={_RUN_CFG.get('ig_username') or '-'} ===")
+    log(f"Akun aktif: {_RUN_CFG.get('_account_label') or _RUN_CFG.get('ig_username') or '-'}; "
+        f"pilihan task: {task_types_summary(_RUN_CFG)}")
     log(f"Jeda aktif: {delays_summary()}; batas "
         f"{MAX_TASKS_PER_HOUR} task/jam, istirahat panjang tiap "
         f"{LONG_REST_EVERY} task")
@@ -407,7 +610,8 @@ def _scrub_config_cookies():
     except Exception:
         return
     bad = [k for k in cfg if "cookie" in k.lower()
-           and k not in ("ig_cookie_file", "delete_cookie_files_after_stop")]
+           and k not in ("ig_cookie_file", "pr_cookie_file",
+                         "delete_cookie_files_after_stop")]
     if bad:
         for k in bad:
             cfg.pop(k, None)
@@ -423,9 +627,9 @@ def cleanup_after_run():
     _scrub_config_cookies()
     if _RUN_CFG.get("delete_cookie_files_after_stop"):
         names = {_RUN_CFG.get("ig_cookie_file", "ig_cookies.txt"),
-                 "pr_cookies.txt"}
+                 _RUN_CFG.get("pr_cookie_file", "pr_cookies.txt")}
         for name in names:
-            path = os.path.join(BASE, os.path.basename(str(name)))
+            path = _safe_base_path(name)
             try:
                 if os.path.isfile(path):
                     os.remove(path)
@@ -690,16 +894,19 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
 
 
 def _quota_summary_readonly(cfg=None):
-    """Ringkasan kuota hari ini tanpa menulis file state (buat menu)."""
+    """Ringkasan kuota akun aktif hari ini tanpa menulis state."""
+    cfg = resolve_account_config(cfg) if cfg is not None else resolve_account_config()
     limits = _daily_limits(cfg or {})
     counts = {k: 0 for k in limits}
-    try:
-        data = json.load(open(STATE_PATH, encoding="utf-8"))
-        if data.get("date") == datetime.now().strftime("%Y-%m-%d"):
-            for k in counts:
-                counts[k] = max(0, int(data.get("counts", {}).get(k, 0)))
-    except Exception:
-        pass
+    for path in (account_state_path(cfg), STATE_PATH):
+        try:
+            data = json.load(open(path, encoding="utf-8"))
+            if data.get("date") == datetime.now().strftime("%Y-%m-%d"):
+                for k in counts:
+                    counts[k] = max(0, int(data.get("counts", {}).get(k, 0)))
+                break
+        except Exception:
+            continue
     return " | ".join(
         f"{k} {counts[k]}/{limits[k]} (sisa {max(0, limits[k] - counts[k])})"
         for k in ("follow", "like", "comment"))
@@ -707,8 +914,11 @@ def _quota_summary_readonly(cfg=None):
 def show_main_menu(cfg=None):
     """Menu utama berwarna: panel rich bila ada, fallback ANSI/polos."""
     cfg = cfg if cfg is not None else load_config()
-    d = get_delays(cfg)
-    quota = _quota_summary_readonly(cfg)
+    profiles = ensure_accounts(cfg)
+    active = find_account(cfg)
+    effective = resolve_account_config(cfg)
+    d = get_delays(effective)
+    quota = _quota_summary_readonly(effective)
     options = [
         ("1", "Setup", "isi username + cookie", "cyan"),
         ("2", "Jalan mode cookie", "3 task, test aman", "green"),
@@ -720,12 +930,23 @@ def show_main_menu(cfg=None):
          "NYALA, log diagnostik terkirim ke penjual tiap run selesai"
          if log_sending_enabled(cfg) else
          "MATI, log hanya tersimpan lokal", "blue"),
+        ("8", "Pilihan task", task_types_summary(effective), "magenta"),
+        ("9", "Akun (multi akun)",
+         (f"aktif {active.get('ig_username') or active.get('label')}, "
+          f"{len(profiles)} akun tersimpan" if active else
+          "belum ada akun, setup dulu di menu 1"), "cyan"),
         ("0", "Keluar", "", "red"),
     ]
     if _console is not None:
         try:
             t = _RichText()
             t.append(f"\U0001f916 BOT PR.SOCIAL {BOT_VERSION}\n", style="bold green")
+            t.append("Akun aktif: ", style="bold cyan")
+            t.append((f"{active.get('ig_username') or active.get('label')} "
+                      f"({len(profiles)} akun)\n" if active else
+                      "belum ada, setup di menu 1\n"))
+            t.append("Pilihan task: ", style="bold cyan")
+            t.append(task_types_summary(effective) + "\n")
             t.append("Kuota hari ini: ", style="bold cyan")
             t.append(quota + "\n")
             t.append("Jeda: ", style="bold cyan")
@@ -748,6 +969,10 @@ def show_main_menu(cfg=None):
     # Fallback ANSI / teks polos
     print()
     print(_ansi("bold", _ansi("green", f"=== \U0001f916 Bot PR.SOCIAL {BOT_VERSION} ===")))
+    print(_ansi("cyan", "Akun aktif: ") +
+          (f"{active.get('ig_username') or active.get('label')} "
+           f"({len(profiles)} akun)" if active else "belum ada"))
+    print(_ansi("cyan", "Pilihan task: ") + task_types_summary(effective))
     print(_ansi("cyan", "Kuota hari ini: ") + quota)
     print(_ansi("cyan", "Jeda: ") + delays_summary(d))
     for num, name, desc, color in options:
@@ -809,6 +1034,137 @@ def edit_delays_menu():
                     "menaikkan risiko banned/pembatasan.")))
     return d
 
+
+
+def edit_task_types_menu():
+    """Menu 8: nyala/matikan jenis task. Default follow+like nyala,
+    comment mati. Tersimpan config.json, berlaku cookie + API."""
+    cfg = load_config()
+    types = get_task_types(cfg)
+    print()
+    print(_ansi("bold", _ansi("magenta", "=== Pilihan task ===")))
+    print("Default: follow NYALA, like NYALA, comment mati.")
+    print("Comment lebih mencolok; nyalakan hanya bila memang mau.")
+    print("Enter = tetap. Ketik on/off, nyala/mati, atau 1/0.")
+    for action in TASK_ACTIONS:
+        while True:
+            raw = input(f"Task {action} "
+                        f"[{'NYALA' if types[action] else 'mati'}]: "
+                        ).strip().lower()
+            if not raw:
+                break
+            if raw in ("on", "nyala", "1", "ya", "yes", "true"):
+                types[action] = True; break
+            if raw in ("off", "mati", "0", "tidak", "no", "false"):
+                types[action] = False; break
+            print(_ansi("red", "  Ketik on/off atau Enter saja."))
+    if not any(types.values()):
+        print(_ansi("yellow", "Semua task mati tidak masuk akal, "
+                    "follow+like dinyalakan lagi."))
+        types = dict(DEFAULT_TASK_TYPES)
+    cfg["task_types"] = types
+    try:
+        save_config(cfg)
+    except OSError as e:
+        print(_ansi("red", f"Gagal simpan config.json: {e}"))
+        return types
+    print(_ansi("green", "Pilihan task tersimpan: "
+                + task_types_summary(cfg)))
+    print("Berlaku mode cookie dan API pada run berikutnya. "
+          "Batas harian per aksi tetap.")
+    return types
+
+def _print_accounts(cfg):
+    profiles = ensure_accounts(cfg)
+    active = find_account(cfg)
+    if not profiles:
+        print("Belum ada akun tersimpan. Setup dulu di menu 1.")
+        return profiles
+    for i, prof in enumerate(profiles, 1):
+        mark = "*" if active and _profile_key(prof) == _profile_key(active) else " "
+        eff = resolve_account_config(cfg, _profile_key(prof))
+        ig_ok = os.path.isfile(_safe_base_path(prof.get("ig_cookie_file")))
+        pr_ok = os.path.isfile(_safe_base_path(prof.get("pr_cookie_file")))
+        print(f" {mark}{i}. {prof.get('label') or '-'} "
+              f"(@{prof.get('ig_username') or '-'})")
+        print(f"     cookie IG: {'ada' if ig_ok else 'BELUM ADA'} "
+              f"({prof.get('ig_cookie_file')}) | pr.social: "
+              f"{'ada' if pr_ok else 'belum ada'} "
+              f"({prof.get('pr_cookie_file')})")
+        print(f"     kuota hari ini: {_quota_summary_readonly(eff)}")
+    print(" * = akun aktif")
+    return profiles
+
+def choose_account_for_run(cfg=None):
+    """Pilih akun sebelum jalan bila lebih dari satu. Enter = aktif.
+    Pilihan dijadikan akun aktif dan tersimpan."""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    profiles = ensure_accounts(cfg)
+    if len(profiles) <= 1:
+        return resolve_account_config(cfg, make_active=bool(profiles))
+    print()
+    print(_ansi("bold", _ansi("cyan", "=== Pilih akun untuk jalan ===")))
+    _print_accounts(cfg)
+    while True:
+        raw = input("Nomor/username akun, Enter = akun aktif: ").strip()
+        prof = find_account(cfg, raw or None)
+        if prof:
+            mirror_active_account(cfg, prof)
+            try: save_config(cfg)
+            except OSError: pass
+            print(_ansi("green", "Akun dipakai: "
+                        f"{prof.get('ig_username') or prof.get('label')}"))
+            return resolve_account_config(cfg, _profile_key(prof),
+                                          make_active=True)
+        print(_ansi("red", "Akun tidak ketemu, ulangi."))
+
+def accounts_menu():
+    """Menu 9: daftar, pilih aktif, tambah, hapus profil akun.
+    Cookie dan kuota harian terpisah per akun."""
+    while True:
+        cfg = load_config()
+        print()
+        print(_ansi("bold", _ansi("cyan", "=== Akun (multi akun) ===")))
+        profiles = _print_accounts(cfg)
+        print("1. Pilih akun aktif")
+        print("2. Tambah akun baru (setup cookie file/drag)")
+        print("3. Hapus profil akun (file cookie tidak ikut dihapus)")
+        print("0. Kembali")
+        pilih = input("Pilih 1/2/3/0: ").strip()
+        if pilih == "0":
+            return
+        if pilih == "1" and profiles:
+            raw = input("Nomor/username akun: ").strip()
+            prof = find_account(cfg, raw)
+            if not prof:
+                print(_ansi("red", "Akun tidak ketemu.")); continue
+            mirror_active_account(cfg, prof)
+            save_config(cfg)
+            print(_ansi("green", "Akun aktif: "
+                        f"{prof.get('ig_username') or prof.get('label')}"))
+            continue
+        if pilih == "2":
+            run_setup(new_account=True)
+            continue
+        if pilih == "3" and profiles:
+            raw = input("Nomor/username akun yang dihapus: ").strip()
+            prof = find_account(cfg, raw)
+            if not prof:
+                print(_ansi("red", "Akun tidak ketemu.")); continue
+            sure = input(f"Hapus profil {prof.get('ig_username') or prof.get('label')}? "
+                         "File cookie tetap ada. Ketik HAPUS: ").strip()
+            if sure != "HAPUS":
+                print("Batal."); continue
+            cfg["accounts"] = [x for x in profiles
+                               if _profile_key(x) != _profile_key(prof)]
+            if cfg["accounts"]:
+                mirror_active_account(cfg, cfg["accounts"][0])
+            else:
+                cfg["active_account"] = ""
+            save_config(cfg)
+            print(_ansi("green", "Profil akun dihapus."))
+            continue
+        print(_ansi("red", "Pilihan tidak dikenal."))
 
 def _read_log_lines(path=None, limit=None):
     path = path or LOG_PATH
@@ -1060,7 +1416,11 @@ def ensure_user_agent(cfg):
     per akun (config "user_agents"), tidak diacak ulang tiap run.
     Ganti UA di tengah sesi akun yang sama adalah pola bot."""
     cfg = cfg if isinstance(cfg, dict) else {}
-    acct = str(cfg.get("ig_username") or "_default")
+    acct = str(cfg.get("ig_username") or cfg.get("_account_key") or "_default")
+    profile = cfg.get("_account_profile") or {}
+    if profile.get("user_agent"):
+        cfg["user_agent"] = profile["user_agent"]
+        return profile["user_agent"]
     per_acct = cfg.get("user_agents")
     if isinstance(per_acct, dict) and per_acct.get(acct):
         return per_acct[acct]
@@ -1078,8 +1438,15 @@ def ensure_user_agent(cfg):
     cfg["user_agent"] = ua
     try:
         on_disk = load_config()
+        profiles = ensure_accounts(on_disk)
+        for prof in profiles:
+            if _profile_key(prof).lower() == _account_slug(acct).lower():
+                prof["user_agent"] = ua
+        on_disk["accounts"] = profiles
         on_disk.setdefault("user_agents", {})[acct] = ua
-        on_disk["user_agent"] = ua
+        active = find_account(on_disk)
+        if active and _profile_key(active).lower() == _account_slug(acct).lower():
+            on_disk["user_agent"] = ua
         save_config(on_disk)
         log(f"User-Agent akun {acct} disimpan di config, "
             "dipakai konsisten tiap run.")
@@ -1393,6 +1760,8 @@ def _find_cookie_files(keywords):
             continue
         if low in ("ig_cookies.txt", "pr_cookies.txt", "license.txt"):
             continue
+        if low.startswith("prsocial-log-"):
+            continue
         if any(k in low for k in keywords):
             path = os.path.join(BASE, name)
             if os.path.isfile(path):
@@ -1519,8 +1888,24 @@ def _ask_cookie(step, label, keywords, known_names,
         return jar, (raw if from_file else None)
 
 
-def run_setup():
+def run_setup(new_account=False):
+    """Setup satu profil akun. Menu 1 = setup/ulang akun aktif atau
+    akun pertama; menu 9 > tambah = profil baru. Cookie tiap akun
+    terpisah di accounts/<username>/, kuota harian dan User-Agent
+    juga per akun. Jalur cookie tetap file/drag/tempel."""
+    cfg = load_config()
+    profiles = ensure_accounts(cfg)
+    active = find_account(cfg)
     print("=== Setup Bot PR.SOCIAL ===")
+    if profiles:
+        print("Akun tersimpan:")
+        _print_accounts(cfg)
+        if new_account:
+            print("Mode: TAMBAH akun baru. Username yang sama dengan "
+                  "akun lama akan memperbarui profil itu.")
+        else:
+            print("Mode: setup/ulang akun. Isi username akun yang mau "
+                  "di-setup; username baru = profil baru.")
     print("Isi satu per satu, tekan Enter tiap selesai.")
     print("Cookie paling gampang lewat file: ekspor pakai Get cookies.txt")
     print("LOCALLY, taruh file .txt-nya di folder yang sama dengan EXE,")
@@ -1529,10 +1914,34 @@ def run_setup():
     print("ditanya cookie, lalu tekan Enter.")
     print("Catatan: log diagnostik (tanpa cookie/token) terkirim ke")
     print("server penjual tiap run selesai. Matikan di menu 7.\n")
-    token = getpass.getpass("1. API key pr.social (Enter kalau pakai mode cookie saja): ").strip()
-    username = input("2. Username Instagram (tanpa @): ").strip().lstrip("@")
-    ua = input("3. User-Agent (Enter = acak Android seperti bot berbayar): ").strip() or random_android_ua()
-    print(f"User-Agent dipakai: {ua}")
+    default_user = "" if new_account else str(
+        (active or {}).get("ig_username") or cfg.get("ig_username") or "")
+    username = input("1. Username Instagram (tanpa @)"
+                     + (f" [{default_user}]" if default_user else "")
+                     + ": ").strip().lstrip("@") or default_user
+    while not username:
+        username = input("   Username wajib diisi: ").strip().lstrip("@")
+    existing = find_account(cfg, username)
+    slug = _account_slug(username)
+    # Profil lama hasil migrasi tetap memakai file cookie lamanya.
+    if existing and not str(existing.get("ig_cookie_file","")).startswith("accounts/"):
+        ig_rel = existing.get("ig_cookie_file") or "ig_cookies.txt"
+        pr_rel = existing.get("pr_cookie_file") or "pr_cookies.txt"
+    else:
+        ig_rel = f"accounts/{slug}/ig_cookies.txt"
+        pr_rel = f"accounts/{slug}/pr_cookies.txt"
+    old_token = str((existing or {}).get("api_token") or "")
+    token = getpass.getpass(
+        "2. API key pr.social (Enter = "
+        + ("tetap pakai yang tersimpan" if old_token else
+           "mode cookie saja") + "): ").strip() or old_token
+    old_ua = str((existing or {}).get("user_agent")
+                 or (cfg.get("user_agents") or {}).get(username) or "")
+    ua = input("3. User-Agent (Enter = "
+               + ("tetap pakai UA akun ini" if old_ua else
+                  "acak Android, lalu tersimpan per akun")
+               + "): ").strip() or old_ua or random_android_ua()
+    print(f"User-Agent akun @{username} dipakai konsisten: {ua}")
     jar, ig_raw = _ask_cookie(4, "Instagram", ("instagram",),
                               IG_COOKIE_NAMES, required="sessionid")
     cookie_text = (ig_raw if ig_raw
@@ -1543,46 +1952,71 @@ def run_setup():
     pr_jar, pr_raw = _ask_cookie(5, "pr.social (mode cookie)",
                                  ("pr.social", "prsocial"),
                                  PR_COOKIE_NAMES, allow_skip=True)
+    # Telegram global, bukan per akun. Enter mempertahankan yang ada.
+    old_tg_token = str(cfg.get("telegram_bot_token") or "")
+    old_tg_chat = str(cfg.get("telegram_chat_id") or "")
+    print("6. Token bot Telegram punya kamu (opsional):")
+    print("   Buat bot lewat @BotFather, token hanya disimpan lokal, "
+          "tidak ditampilkan.")
+    tg_token = getpass.getpass(
+        "   Token Telegram (Enter = "
+        + ("tetap" if old_tg_token else "tanpa notifikasi")
+        + "): ").strip() or old_tg_token
+    tg_chat = old_tg_chat
+    if tg_token:
+        tg_chat = input("7. Chat ID Telegram kamu (angka, dari "
+                        "@userinfobot)"
+                        + (f" [{old_tg_chat}]" if old_tg_chat else "")
+                        + ": ").strip() or old_tg_chat
+    # Tulis cookie profil ini saja.
+    ig_path = _safe_base_path(ig_rel)
+    os.makedirs(os.path.dirname(ig_path) or BASE, exist_ok=True)
+    with open(ig_path, "w", encoding="utf-8") as f:
+        f.write(cookie_text + "\n")
+    try: os.chmod(ig_path, 0o600)
+    except OSError: pass
     if pr_jar:
-        pr_path = os.path.join(BASE, "pr_cookies.txt")
+        pr_path = _safe_base_path(pr_rel)
+        os.makedirs(os.path.dirname(pr_path) or BASE, exist_ok=True)
         pr_text = (pr_raw if pr_raw
                    else "; ".join(f"{k}={v}" for k, v in pr_jar.items()))
         if not pr_text.endswith("\n"):
             pr_text += "\n"
         with open(pr_path, "w", encoding="utf-8") as f:
             f.write(pr_text)
-        os.chmod(pr_path, 0o600)
+        try: os.chmod(pr_path, 0o600)
+        except OSError: pass
         print(f"Cookie pr.social kebaca: {len(pr_jar)} item, "
-              "tersalin ke pr_cookies.txt")
-    print("6. Token bot Telegram punya kamu (opsional, Enter = tanpa notifikasi):")
-    print("   Buat bot lewat @BotFather, token hanya disimpan lokal, tidak ditampilkan.")
-    tg_token = getpass.getpass("   Token Telegram: ").strip()
-    tg_chat = ""
-    if tg_token:
-        tg_chat = input("7. Chat ID Telegram kamu (angka, dari @userinfobot): ").strip()
-    cfg = load_config()  # pertahankan jeda/UA per akun yang tersimpan
-    cfg.update({"api_token": token, "ig_username": username, "user_agent": ua,
-           "user_agents": {**cfg.get("user_agents", {}), username: ua},
-           "ig_cookie_file": "ig_cookies.txt",
-           "daily_target_min": 50, "daily_target_max": 80,
-           "daily_limits": dict(DEFAULT_DAILY_LIMITS),
-           "telegram_bot_token": tg_token, "telegram_chat_id": tg_chat,
-           "delete_cookie_files_after_stop":
-               cfg.get("delete_cookie_files_after_stop", False)})
-    with open(CFG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=1)
-    os.chmod(CFG_PATH, 0o600)
-    cookie_path = os.path.join(BASE, "ig_cookies.txt")
-    with open(cookie_path, "w", encoding="utf-8") as f:
-        f.write(cookie_text + "\n")
-    os.chmod(cookie_path, 0o600)
-    print("\nBeres. config.json dan ig_cookies.txt tersimpan terkunci.")
-    print(f"Batas harian: follow {DEFAULT_DAILY_LIMITS['follow']}, "
-          f"like {DEFAULT_DAILY_LIMITS['like']}, "
-          f"comment {DEFAULT_DAILY_LIMITS['comment']} (ubah di config.json).")
+              f"tersalin ke {pr_rel}")
+    profile = _normalize_profile({
+        "label": username, "ig_username": username,
+        "api_token": token, "ig_cookie_file": ig_rel,
+        "pr_cookie_file": pr_rel, "user_agent": ua,
+    }, cfg)
+    profiles = [x for x in profiles
+                if _profile_key(x).lower() != _profile_key(profile).lower()]
+    profiles.append(profile)
+    cfg["accounts"] = profiles
+    cfg.setdefault("daily_limits", dict(DEFAULT_DAILY_LIMITS))
+    cfg.setdefault("task_types", dict(DEFAULT_TASK_TYPES))
+    cfg.setdefault("daily_target_min", 50)
+    cfg.setdefault("daily_target_max", 80)
+    cfg["telegram_bot_token"] = tg_token
+    cfg["telegram_chat_id"] = tg_chat
+    cfg.setdefault("delete_cookie_files_after_stop", False)
+    cfg.setdefault("user_agents", {})[username] = ua
+    mirror_active_account(cfg, profile)
+    save_config(cfg)
+    print(f"\nBeres. Profil @{username} tersimpan dan jadi akun aktif.")
+    print(f"Cookie IG: {ig_rel} | cookie pr.social: {pr_rel}")
+    print(f"Total akun tersimpan: {len(profiles)}. "
+          "Ganti/tambah akun di menu 9.")
+    print(f"Pilihan task: {task_types_summary(cfg)} (menu 8).")
+    print("Batas harian per akun: "
+          + ", ".join(f"{k} {v}" for k, v in _daily_limits(cfg).items())
+          + " (ubah di config.json).")
     print("Notifikasi Telegram:", "aktif" if tg_token and tg_chat else "mati")
-    print("Lanjut dry-run: python bot.py")
-
+    return profile
 
 
 def discover_web_endpoints(pr_cookies, ua):
@@ -1644,10 +2078,14 @@ def _cancel_task(pr, task_id):
         log(f"Cancel task {task_id} gagal: {type(e).__name__}: {e}")
 
 def run_cookie_mode(cfg, max_tasks):
+    cfg = resolve_account_config(cfg, cfg.get("_account_key")
+                                 if isinstance(cfg, dict) else None)
     ua = ensure_user_agent(cfg)
-    pr = session_with(load_cookies(os.path.join(BASE, "pr_cookies.txt")),
+    pr = session_with(load_cookies(_safe_base_path(
+                      cfg.get("pr_cookie_file", "pr_cookies.txt"))),
                       "https://pr.social/tasks", ua)
-    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
+    ig = Instagram(load_cookies(_safe_base_path(
+                   cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
     username = cfg.get("ig_username")
     apply_delays(cfg)
     show_warning()
@@ -1675,8 +2113,11 @@ def run_cookie_mode(cfg, max_tasks):
                      if a.get("platform") == "instagram"), None)
         all_rows = page.get("list", {}).get("rows", []) or []
         ig_rows = [x for x in all_rows if x.get("platform") == "instagram"]
-        act_rows = [x for x in ig_rows
-                    if x.get("action") in ("follow", "like", "comment")]
+        enabled = enabled_task_actions(cfg)
+        all_act_rows = [x for x in ig_rows
+                        if x.get("action") in TASK_ACTIONS]
+        act_rows = [x for x in all_act_rows
+                    if x.get("action") in enabled]
         fresh = [x for x in act_rows if x.get("id") not in seen]
         capped = [x for x in fresh if not quota.can(x.get("action"))]
         rows = [x for x in fresh if quota.can(x.get("action"))]
@@ -1684,7 +2125,10 @@ def run_cookie_mode(cfg, max_tasks):
         if not rows:
             log(f"Tidak ada task yang bisa diambil. Total row {len(all_rows)}, "
                 f"Instagram {len(ig_rows)}, aksi follow/like/comment "
-                f"{len(act_rows)}, tersaring seen {len(act_rows) - len(fresh)}, "
+                f"{len(all_act_rows)}, aktif {','.join(enabled) or '-'} "
+                f"{len(act_rows)}, jenis mati tersaring "
+                f"{len(all_act_rows) - len(act_rows)}, "
+                f"tersaring seen {len(act_rows) - len(fresh)}, "
                 f"mentok kuota harian {len(capped)}. "
                 f"Task dicoba run ini: {attempted}, selesai: {done}. "
                 f"Kuota: {quota.summary()}")
@@ -1948,6 +2392,9 @@ def _main_inner():
                     help="ekspor log diagnostik jadi satu file teks")
     ap.add_argument("--max-tasks", type=int, default=0,
                     help="batasi jumlah task (buat test, mis. 3)")
+    ap.add_argument("--account", default="",
+                    help="akun yang dipakai: nomor, username IG, atau label "
+                         "(default akun aktif)")
     args = ap.parse_args()
     if args.demo_panel:
         show_warning()
@@ -1977,14 +2424,14 @@ def _main_inner():
         while True:
             show_main_menu(load_config())
             pilih = input(_ansi("bold", _ansi("cyan",
-                          "Pilih 1/2/3/4/5/6/7/0: "))).strip()
+                          "Pilih 1/2/3/4/5/6/7/8/9/0: "))).strip()
             if pilih == "1":
                 run_setup()
                 print(_ansi("green",
                             "Setup selesai. Lanjut pilih 2 untuk jalan."))
                 continue
             if pilih in ("2", "3"):
-                run_cookie_mode(load_config(),
+                run_cookie_mode(choose_account_for_run(load_config()),
                                 3 if pilih == "2" else 9999)
                 input("Selesai. Enter untuk keluar...")
                 return
@@ -2000,43 +2447,63 @@ def _main_inner():
             if pilih == "7":
                 toggle_log_sending_menu()
                 continue
+            if pilih == "8":
+                edit_task_types_menu()
+                continue
+            if pilih == "9":
+                accounts_menu()
+                continue
             if pilih in ("0", "q", "keluar"):
                 return
-            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/7/0."))
+            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/5/6/7/8/9/0."))
     if args.setup:
         run_setup()
         return
     if args.cookie_live:
-        cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
+        cfg = resolve_account_config(load_config(), args.account or None,
+                                     make_active=True)
         run_cookie_mode(cfg, args.max_tasks or 3)
         return
     if args.web_tasks:
-        cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
-        web_tasks_dump(load_cookies(os.path.join(BASE, "pr_cookies.txt")), cfg.get("user_agent") or None)
+        cfg = resolve_account_config(load_config(), args.account or None,
+                                     make_active=True)
+        web_tasks_dump(load_cookies(_safe_base_path(
+            cfg.get("pr_cookie_file", "pr_cookies.txt"))),
+            ensure_user_agent(cfg))
         return
     if args.discover:
-        cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
-        pr = load_cookies(os.path.join(BASE, "pr_cookies.txt"))
-        scripts, endpoints = discover_web_endpoints(pr, cfg.get("user_agent") or None)
+        cfg = resolve_account_config(load_config(), args.account or None,
+                                     make_active=True)
+        pr = load_cookies(_safe_base_path(
+            cfg.get("pr_cookie_file", "pr_cookies.txt")))
+        scripts, endpoints = discover_web_endpoints(pr, ensure_user_agent(cfg))
         print("Script halaman:", scripts)
         print("Endpoint:")
         for e in endpoints:
             print(" ", e)
         return
 
-    cfg = json.load(open(CFG_PATH, encoding="utf-8")) if os.path.isfile(CFG_PATH) else {}
-    ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ensure_user_agent(cfg))
+    cfg = resolve_account_config(load_config(), args.account or None,
+                                 make_active=True)
+    ig = Instagram(load_cookies(_safe_base_path(
+        cfg.get("ig_cookie_file", "ig_cookies.txt"))),
+        ensure_user_agent(cfg))
     token = cfg.get("api_token", "")
     api = PrSocialAPI(token) if token and "GANTI" not in token else None
 
     log(f"Mode: {'LIVE' if args.live else 'DRY-RUN'}")
     me = ig.check(cfg.get('ig_username'))
-    ig.sync_cookies(os.path.join(BASE, cfg.get('ig_cookie_file', 'ig_cookies.txt')))
+    ig.sync_cookies(_safe_base_path(cfg.get('ig_cookie_file', 'ig_cookies.txt')))
     log(f"Instagram: {me}")
     if api:
         try:
+            enabled = enabled_task_actions(cfg)
+            log(f"Akun aktif: {cfg.get('_account_label')}; "
+                f"pilihan task: {task_types_summary(cfg)} "
+                "(comment tidak tersedia lewat API resmi)")
             svcs = [s for s in api.services()
                     if s.get("platform") == "instagram"
+                    and s.get("action") in enabled
                     and s.get("action") in ("follow", "like")
                     and s.get("available", 0) > 0]
             svcs.sort(key=lambda s: s.get("reward", 0), reverse=True)
