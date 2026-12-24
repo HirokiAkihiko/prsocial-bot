@@ -6,3 +6,4 @@ __pycache__/
 .secrets/
 dist/
 license.txt*
+daily_state.json
