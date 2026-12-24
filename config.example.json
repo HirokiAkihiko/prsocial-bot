@@ -17,5 +17,21 @@
   "action_max": 30,
   "between_tasks": 25
  },
- "send_logs": true
+ "send_logs": true,
+ "task_types": {
+  "follow": true,
+  "like": true,
+  "comment": false
+ },
+ "active_account": "hiroki.akihiko",
+ "accounts": [
+  {
+   "label": "hiroki.akihiko",
+   "ig_username": "hiroki.akihiko",
+   "api_token": "prsa_GANTI_DENGAN_KUNCI_KAMU",
+   "ig_cookie_file": "accounts/hiroki.akihiko/ig_cookies.txt",
+   "pr_cookie_file": "accounts/hiroki.akihiko/pr_cookies.txt",
+   "user_agent": ""
+  }
+ ]
 }
