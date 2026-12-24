@@ -18,6 +18,7 @@
   "between_tasks": 25
  },
  "send_logs": true,
+ "fingerprint_enabled": false,
  "task_types": {
   "follow": true,
   "like": true,
