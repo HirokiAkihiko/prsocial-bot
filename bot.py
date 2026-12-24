@@ -384,25 +384,122 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
     print(_ansi("green", "\u2514" + "\u2500" * width + "\u2518"), flush=True)
 
 
-def load_cookies(path):
-    """Baca cookie format header (a=b; c=d) atau Netscape cookies.txt."""
-    if not os.path.isfile(path):
-        sys.exit(f"File cookie tidak ada: {path}")
-    text = open(path, encoding="utf-8").read().strip()
+IG_COOKIE_NAMES = [
+    "sessionid", "csrftoken", "ds_user_id", "mid", "ig_did", "datr",
+    "rur", "shbid", "shbts", "ps_l", "ps_n", "wd", "ig_nrcb", "dpr",
+    "ig_direct_region_hint", "ds_user", "ig_lang", "ig_cb",
+]
+PR_COOKIE_NAMES = [
+    "laravel_session", "XSRF-TOKEN", "remember_web", "prsocial_session",
+    "pr_session", "cf_clearance", "__cf_bm", "_cfuvid", "PHPSESSID",
+    "ci_session", "connect.sid", "auth_token", "sessionid", "session",
+    "token", "user_id", "locale", "lang", "theme", "_ga", "_gid",
+    "__gads", "__gpi",
+]
+
+# Pola nilai per nama, buat memotong nilai dari blob tempelan yang
+# tab/newline-nya hilang (paste Netscape ke CMD Windows).
+_COOKIE_VALUE_PATTERNS = {
+    "sessionid": r"\d+(?:%3A|:)[A-Za-z0-9_\-]+(?:%3A|:)\d+"
+                 r"(?:(?:%3A|:)[A-Za-z0-9_\-]+)?",
+    "csrftoken": r"[A-Za-z0-9]{16,64}",
+    "ds_user_id": r"\d+",
+    "ig_did": r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+              r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+    "ps_l": r"[01]", "ps_n": r"[01]", "ig_nrcb": r"[01]", "ig_cb": r"[01]",
+    "wd": r"\d+x\d+",
+    "dpr": r"\d+(?:\.\d+)?",
+    "shbid": r"[0-9]+(?:%2C[0-9]+)+",
+    "shbts": r"[0-9]+(?:%2C[0-9]+)+",
+    "laravel_session": r"[A-Za-z0-9%+/=_\-]+",
+    "XSRF-TOKEN": r"[A-Za-z0-9%+/=_\-]+",
+    "remember_web": r"[A-Za-z0-9%+/=_\-|]+",
+    "cf_clearance": r"[A-Za-z0-9._\-]+",
+    "__cf_bm": r"[A-Za-z0-9._\-]+",
+    "_cfuvid": r"[A-Za-z0-9._\-]+",
+}
+
+
+def _trim_cookie_value(name, raw):
+    raw = raw.strip().strip(";").strip()
+    if raw.endswith("END") and len(raw) > 12:
+        raw = raw[:-3]
+    pat = _COOKIE_VALUE_PATTERNS.get(name)
+    if pat:
+        m = re.match(pat, raw)
+        if m:
+            return m.group(0)
+    # nilai umum: sampai spasi/titik-koma, buang sisa penanda domain
+    raw = re.split(r"[\s;]", raw, maxsplit=1)[0]
+    raw = re.sub(r"\.?(?:instagram\.com|pr\.social).*$", "", raw)
+    return raw.strip("\"'")
+
+
+def parse_cookie_text(text, known_names=()):
+    """Baca cookie dari teks tempelan apa pun.
+
+    Terima: Netscape rapi (tab), header satu baris (a=b; c=d), dan blob
+    menyatu hasil paste ke CMD Windows (tab hilang, baris Netscape
+    menempel jadi satu: .instagram.comTRUE/TRUE183...sessionid<VALUE>
+    .instagram.comTRUE/...). Blob dibaca dengan mencari nama cookie
+    yang dikenal lalu mengambil nilainya sampai penanda berikutnya.
+    """
     jar = {}
-    for line in text.splitlines():
+    for line in (text or "").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        if "\t" in line:  # Netscape
-            parts = line.split("\t")
-            if len(parts) >= 7:
-                jar[parts[5]] = parts[6]
-        else:  # header
-            for pair in line.split(";"):
-                if "=" in pair:
-                    k, v = pair.split("=", 1)
-                    jar[k.strip()] = v.strip()
+        parts = line.split("\t") if "\t" in line else line.split()
+        if len(parts) >= 7 and "." in parts[0] and "=" not in parts[0]:
+            jar.setdefault(parts[5], parts[6])
+            continue
+        for pair in line.split(";"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k and v and " " not in k:
+                    jar.setdefault(k, v)
+    if known_names:
+        blob = text or ""
+        events = []
+        for name in known_names:
+            # nilai boleh menempel langsung sesudah nama (blob CMD),
+            # jadi tidak ada batas kata di belakang nama
+            for m in re.finditer(r"(?<![A-Za-z_])" + re.escape(name), blob):
+                events.append((m.start(), m.end(), name))
+        # nama pendek yang jadi awalan nama panjang di posisi sama
+        # (session vs sessionid, ds_user vs ds_user_id) dibuang
+        events = [e for e in events if not any(
+            o[0] == e[0] and o[1] > e[1] for o in events)]
+        events.sort()
+        domains = [m.start() for m in
+                   re.finditer(r"\.?(?:instagram\.com|pr\.social)", blob)]
+        for i, (pos, end_name, name) in enumerate(events):
+            if name in jar:
+                continue
+            start = end_name
+            while start < len(blob) and blob[start] in " \t=":
+                start += 1
+            ends = [len(blob)]
+            if i + 1 < len(events):
+                ends.append(events[i + 1][0])
+            ends += [d for d in domains if d > start]
+            for sep in (";", "\n", "\r", "\t", " "):
+                j = blob.find(sep, start)
+                if j != -1:
+                    ends.append(j)
+            value = _trim_cookie_value(name, blob[start:min(ends)])
+            if value:
+                jar[name] = value
+    return jar
+
+
+def load_cookies(path):
+    """Baca cookie format header, Netscape, atau blob tempelan CMD."""
+    if not os.path.isfile(path):
+        sys.exit(f"File cookie tidak ada: {path}")
+    text = open(path, encoding="utf-8").read().strip()
+    jar = parse_cookie_text(text, IG_COOKIE_NAMES + PR_COOKIE_NAMES)
     if not jar:
         sys.exit(f"Tidak ada cookie terbaca dari {path}")
     return jar
@@ -644,20 +741,15 @@ def run_setup():
                 break
             continue
         lines.append(stripped)
-    # Normalisasi: terima header / Netscape, buang duplikat (paste dobel di Termux)
-    jar = {}
-    for line in lines:
-        parts = line.split()
-        if len(parts) >= 7 and parts[0].endswith("instagram.com"):
-            jar.setdefault(parts[5], parts[6])
-        else:
-            for pair in line.split(";"):
-                if "=" in pair:
-                    k, v = pair.split("=", 1)
-                    if v.strip():
-                        jar.setdefault(k.strip(), v.strip())
+    # Normalisasi: header / Netscape rapi / blob menyatu paste CMD,
+    # buang duplikat (paste dobel di Termux)
+    jar = parse_cookie_text("\n".join(lines), IG_COOKIE_NAMES)
     if "sessionid" not in jar:
-        sys.exit("Cookie tidak mengandung sessionid. Ulangi setup, salin semua cookie IG.")
+        terbaca = ", ".join(sorted(jar)) if jar else "tidak ada"
+        sys.exit("Cookie tidak mengandung sessionid. "
+                 f"Yang terbaca: {terbaca}. "
+                 "Pastikan tempelan dari tab instagram.com yang sudah "
+                 "login, lalu ulangi setup.")
     cookie_text = "; ".join(f"{k}={v}" for k, v in jar.items())
     print(f"Cookie IG kebaca: {len(jar)} item ({', '.join(sorted(jar))})")
     print("5. Cookie pr.social (mode cookie, Enter kalau skip): tempel, lalu Enter di baris kosong.")
@@ -672,17 +764,7 @@ def run_setup():
                 break
             continue
         pr_lines.append(stripped)
-    pr_jar = {}
-    for line in pr_lines:
-        parts = line.split()
-        if len(parts) >= 7 and "pr.social" in parts[0]:
-            pr_jar.setdefault(parts[5], parts[6])
-        else:
-            for pair in line.split(";"):
-                if "=" in pair:
-                    k, v = pair.split("=", 1)
-                    if v.strip():
-                        pr_jar.setdefault(k.strip(), v.strip())
+    pr_jar = parse_cookie_text("\n".join(pr_lines), PR_COOKIE_NAMES)
     if pr_jar:
         pr_path = os.path.join(BASE, "pr_cookies.txt")
         with open(pr_path, "w", encoding="utf-8") as f:
