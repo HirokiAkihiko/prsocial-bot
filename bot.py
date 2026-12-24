@@ -31,12 +31,17 @@ ERROR_LOG_PATH = os.path.join(BASE, "error.log")
 # Nilai 0 = aksi itu dimatikan hari itu.
 DEFAULT_DAILY_LIMITS = {"follow": 40, "like": 60, "comment": 20}
 
-# Jeda antar task (detik, acak): lebih panjang & manusiawi.
-# Jeda MENGURANGI risiko banned/pembatasan, BUKAN jaminan aman.
-# Akun pemilik sendiri kena pembatasan 23 Des 2026 walau sudah pakai jeda.
-DELAYS = {"follow": (90, 180), "comment": (120, 240), "like": (60, 120)}
-PRE_ACTION_DELAY = (8, 25)    # jeda sesudah start task, sebelum aksi IG
-CHECK_DELAY = (30, 60)        # jeda sesudah aksi, sebelum api-check/report
+# Jeda default (detik) sesuai permintaan pemilik 24 Des 2026:
+# sebelum aksi IG dan sebelum check/report acak 20-30, antar task 25,
+# sebelum ambil task tetap pendek 5-15. Bisa diubah lewat menu 4
+# "Atur jeda" (tersimpan di config.json "delays").
+# PERINGATAN: jeda pendek ini MENAIKKAN risiko banned/pembatasan
+# dibanding jeda panjang sebelumnya. Jeda mengurangi risiko,
+# BUKAN jaminan aman. Akun pemilik sendiri kena pembatasan
+# 23 Des 2026 walau sudah pakai jeda.
+DEFAULT_DELAYS = {"action_min": 20, "action_max": 30,
+                  "between_tasks": 25}
+PRE_TASK_DELAY = (5, 15)      # jeda sebelum ambil task
 LONG_REST_EVERY = 5           # istirahat panjang tiap N task selesai
 LONG_REST = (300, 600)        # 5-10 menit
 MAX_TASKS_PER_HOUR = 15       # batas keras task selesai per jam
@@ -44,16 +49,124 @@ REST_EVERY = 20
 REST_SECONDS = 30 * 60
 DAILY_TARGET = (50, 80)
 
+# Jeda aktif run berjalan (diisi apply_delays dari config).
+_DELAYS = dict(DEFAULT_DELAYS)
+
+def _clamp_delay(v, default):
+    try:
+        return max(0, min(3600, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+def get_delays(cfg=None):
+    """Jeda dari config.json ("delays": {...} atau kunci datar
+    delay_action_min/delay_action_max/delay_between_tasks),
+    divalidasi dan di-clamp 0-3600 detik. Min>max ditukar."""
+    d = dict(DEFAULT_DELAYS)
+    raw = (cfg or {}).get("delays") or {}
+    if isinstance(raw, dict):
+        for k in d:
+            if k in raw:
+                d[k] = _clamp_delay(raw[k], d[k])
+    for k in d:
+        v = (cfg or {}).get(f"delay_{k}")
+        if v is not None:
+            d[k] = _clamp_delay(v, d[k])
+    if d["action_min"] > d["action_max"]:
+        d["action_min"], d["action_max"] = d["action_max"], d["action_min"]
+    return d
+
+def apply_delays(cfg=None):
+    global _DELAYS
+    _DELAYS = get_delays(cfg)
+    return _DELAYS
+
+def delays_summary(d=None):
+    d = d or _DELAYS
+    return (f"aksi/check {d['action_min']}-{d['action_max']} dtk, "
+            f"antar task {d['between_tasks']} dtk, "
+            f"sebelum ambil task {PRE_TASK_DELAY[0]}-{PRE_TASK_DELAY[1]} dtk")
+
+def action_delay():
+    """Jeda acak sebelum aksi IG / sebelum check-report."""
+    return random.randint(_DELAYS["action_min"], _DELAYS["action_max"])
+
+def between_delay():
+    """Jeda antar task."""
+    return _DELAYS["between_tasks"]
+
+def load_config():
+    try:
+        cfg = json.load(open(CFG_PATH, encoding="utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+def save_config(cfg):
+    with open(CFG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+    try:
+        os.chmod(CFG_PATH, 0o600)
+    except OSError:
+        pass
+
 UA = ("Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36")
 
 
-def log(msg):
-    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
-    print(line, flush=True)
+# ---------- Warna terminal (ANSI, aman fallback teks polos) ----------
+_C = {"reset": "\033[0m", "green": "\033[92m", "cyan": "\033[96m",
+      "magenta": "\033[95m", "bold": "\033[1m", "red": "\033[91m",
+      "yellow": "\033[93m", "dim": "\033[2m", "blue": "\033[94m"}
+
+def _enable_windows_ansi():
+    """CMD Windows lama: nyalakan VT processing biar ANSI berwarna.
+    Gagal = diam saja, fallback teks polos tetap jalan."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        for handle_id in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            h = k.GetStdHandle(handle_id)
+            mode = ctypes.c_ulong()
+            if k.GetConsoleMode(h, ctypes.byref(mode)):
+                k.SetConsoleMode(h, mode.value | 0x0004)  # VT processing
+    except Exception:
+        pass
+
+def _ansi(code, text):
+    try:
+        if not sys.stdout.isatty():
+            return text
+    except Exception:
+        return text
+    return _C[code] + text + _C["reset"]
+
+def _log_kind(msg):
+    """Klasifikasi warna log: sukses hijau, gagal merah,
+    peringatan kuning, info cyan."""
+    m = msg.lower()
+    if any(s in m for s in ("shield", "gagal", "error", "kedaluwarsa",
+                            "tidak valid", "berhenti total")):
+        return "red"
+    if any(s in m for s in ("peringatan", "mentok", "istirahat",
+                            "tidak ada task", "batas ", "jeda",
+                            "tersaring", "slot", "tidak jadi")):
+        return "yellow"
+    if any(s in m for s in ("eksekusi ig: ok", "berhasil", "selesai",
+                            "aktif", "ringkasan", "http 200")):
+        return "green"
+    return "cyan"
+
+def log(msg, kind=None):
+    stamp = f"[{datetime.now():%Y-%m-%d %H:%M:%S}]"
+    line = f"{stamp} {msg}"
+    print(_ansi("dim", stamp) + " " + _ansi(kind or _log_kind(msg), msg),
+          flush=True)
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+            f.write(line + "\n")  # file log tetap teks polos
     except OSError:
         pass  # folder tidak bisa ditulis: log layar saja, jangan crash
 
@@ -251,21 +364,25 @@ try:
 except Exception:
     _console = None
 
-_C = {"reset": "\033[0m", "green": "\033[92m", "cyan": "\033[96m",
-      "magenta": "\033[95m", "bold": "\033[1m", "red": "\033[91m",
-      "yellow": "\033[93m"}
-
-def _ansi(code, text):
-    if not sys.stdout.isatty():
-        return text
-    return _C[code] + text + _C["reset"]
-
-WARNING = ("PERINGATAN: jeda panjang mengurangi risiko banned/pembatasan, "
-           "BUKAN jaminan aman. Akun pemilik bot ini sendiri kena "
-           "pembatasan 23 Des 2026. Pakai akun cadangan, jangan akun utama.")
+WARNING = ("PERINGATAN RISIKO: jeda pendek (aksi/check 20-30 dtk, "
+           "antar task 25 dtk) MENAIKKAN risiko banned/pembatasan "
+           "Instagram dan pr.social dibanding jeda panjang. Jeda "
+           "mengurangi risiko, BUKAN jaminan aman. Akun pemilik bot "
+           "ini sendiri kena pembatasan 23 Des 2026, dan akun client "
+           "kena HTTP 429. Pakai akun cadangan, jangan akun utama, "
+           "berhenti total kalau ada spam/checkpoint/429.")
 
 def show_warning():
-    print(_ansi("yellow", WARNING), flush=True)
+    if _console is not None:
+        try:
+            _console.print(_RichPanel(
+                _RichText(WARNING, style="bold yellow"),
+                title="[bold red]\u26a0 PERINGATAN[/bold red]",
+                border_style="yellow", expand=False))
+            return
+        except Exception:
+            pass
+    print(_ansi("bold", _ansi("yellow", WARNING)), flush=True)
 
 def countdown(seconds, label):
     """Tunggu dengan hitung mundur di layar (aman di non-TTY)."""
@@ -282,7 +399,8 @@ def countdown(seconds, label):
         if left <= 0:
             break
         m, sec = divmod(left, 60)
-        sys.stdout.write(f"\r\U0001f916 {label}: {m:02d}:{sec:02d}   ")
+        sys.stdout.write("\r" + _ansi("yellow",
+                         f"\U0001f916 {label}: {m:02d}:{sec:02d}") + "   ")
         sys.stdout.flush()
         time.sleep(min(1, max(0.05, end - time.time())))
     sys.stdout.write("\r" + " " * 60 + "\r")
@@ -389,6 +507,121 @@ def show_task_panel(tugas, reward, link, username, status="-", eligible="-",
     except Exception:
         for kind, *v in rows:
             print("PR.SOCIAL | " + " | ".join(str(x) for x in v), flush=True)
+
+
+def _quota_summary_readonly(cfg=None):
+    """Ringkasan kuota hari ini tanpa menulis file state (buat menu)."""
+    limits = _daily_limits(cfg or {})
+    counts = {k: 0 for k in limits}
+    try:
+        data = json.load(open(STATE_PATH, encoding="utf-8"))
+        if data.get("date") == datetime.now().strftime("%Y-%m-%d"):
+            for k in counts:
+                counts[k] = max(0, int(data.get("counts", {}).get(k, 0)))
+    except Exception:
+        pass
+    return " | ".join(
+        f"{k} {counts[k]}/{limits[k]} (sisa {max(0, limits[k] - counts[k])})"
+        for k in ("follow", "like", "comment"))
+
+def show_main_menu(cfg=None):
+    """Menu utama berwarna: panel rich bila ada, fallback ANSI/polos."""
+    cfg = cfg if cfg is not None else load_config()
+    d = get_delays(cfg)
+    quota = _quota_summary_readonly(cfg)
+    options = [
+        ("1", "Setup", "isi username + cookie", "cyan"),
+        ("2", "Jalan mode cookie", "3 task, test aman", "green"),
+        ("3", "Jalan mode cookie", "tanpa batas task", "magenta"),
+        ("4", "Atur jeda", delays_summary(d), "yellow"),
+        ("0", "Keluar", "", "red"),
+    ]
+    if _console is not None:
+        try:
+            t = _RichText()
+            t.append("\U0001f916 BOT PR.SOCIAL\n", style="bold green")
+            t.append("Kuota hari ini: ", style="bold cyan")
+            t.append(quota + "\n")
+            t.append("Jeda: ", style="bold cyan")
+            t.append(delays_summary(d) + "\n")
+            t.append(f"Batas: {MAX_TASKS_PER_HOUR} task/jam, "
+                     "istirahat panjang tiap "
+                     f"{LONG_REST_EVERY} task\n\n", style="dim")
+            for num, name, desc, color in options:
+                t.append(f"  {num}. ", style=f"bold {color}")
+                t.append(name, style=f"bold {color}")
+                if desc:
+                    t.append(f"  ({desc})", style="dim")
+                t.append("\n")
+            _console.print(_RichPanel(
+                t, title="[bold cyan]PR.SOCIAL[/bold cyan]",
+                border_style="green", expand=False))
+            return
+        except Exception:
+            pass
+    # Fallback ANSI / teks polos
+    print()
+    print(_ansi("bold", _ansi("green", "=== \U0001f916 Bot PR.SOCIAL ===")))
+    print(_ansi("cyan", "Kuota hari ini: ") + quota)
+    print(_ansi("cyan", "Jeda: ") + delays_summary(d))
+    for num, name, desc, color in options:
+        line = _ansi("bold", _ansi(color, f"{num}. {name}"))
+        if desc:
+            line += f" ({desc})"
+        print(line)
+
+def _ask_delay(label, current):
+    """Tanya satu nilai jeda. Enter = tetap. Validasi 0-3600."""
+    while True:
+        raw = input(f"{label} [{current}]: ").strip()
+        if not raw:
+            return current
+        try:
+            v = int(raw)
+        except ValueError:
+            print(_ansi("red", "  Harus angka bulat detik, coba lagi."))
+            continue
+        if not 0 <= v <= 3600:
+            print(_ansi("red", "  Di luar rentang masuk akal 0-3600 detik."))
+            continue
+        return v
+
+def edit_delays_menu():
+    """Menu 4: ubah jeda, simpan ke config.json, berlaku run berikut."""
+    cfg = load_config()
+    d = get_delays(cfg)
+    print()
+    print(_ansi("bold", _ansi("yellow", "=== Atur jeda (detik) ===")))
+    print(f"Sekarang: {delays_summary(d)}")
+    print("Enter = nilai tetap. Jeda makin pendek = risiko banned "
+          "makin naik.")
+    d["action_min"] = _ask_delay(
+        "Jeda aksi/check minimum", d["action_min"])
+    d["action_max"] = _ask_delay(
+        "Jeda aksi/check maksimum", d["action_max"])
+    d["between_tasks"] = _ask_delay(
+        "Jeda antar task", d["between_tasks"])
+    if d["action_min"] > d["action_max"]:
+        d["action_min"], d["action_max"] = d["action_max"], d["action_min"]
+        print(_ansi("yellow",
+                    "  Min > max, ditukar otomatis biar masuk akal."))
+    cfg["delays"] = d
+    try:
+        save_config(cfg)
+    except OSError as e:
+        print(_ansi("red", f"Gagal simpan config.json: {e}"))
+        print("Pindahkan EXE ke folder yang bisa ditulis "
+              "(mis. Documents), lalu coba lagi.")
+        return d
+    apply_delays(cfg)
+    print(_ansi("green", f"Jeda tersimpan: {delays_summary(d)}"))
+    print("Berlaku untuk run berikutnya. Batas harian dan "
+          f"{MAX_TASKS_PER_HOUR} task/jam tetap.")
+    if d["action_max"] < 20 or d["between_tasks"] < 25:
+        print(_ansi("bold", _ansi("yellow",
+                    "PERINGATAN: jeda di bawah default 20-30/25 dtk "
+                    "menaikkan risiko banned/pembatasan.")))
+    return d
 
 
 IG_COOKIE_NAMES = [
@@ -990,7 +1223,9 @@ def run_cookie_mode(cfg, max_tasks):
                       "https://pr.social/tasks", ua)
     ig = Instagram(load_cookies(os.path.join(BASE, cfg.get("ig_cookie_file", "ig_cookies.txt"))), ua)
     username = cfg.get("ig_username")
+    apply_delays(cfg)
     show_warning()
+    log(f"Jeda dipakai: {delays_summary()}")
     quota = begin_run(cfg)
     done, seen, attempted, seen_reset = 0, set(), 0, False
     while done < max_tasks:
@@ -1032,7 +1267,7 @@ def run_cookie_mode(cfg, max_tasks):
                 seen_reset = True
                 seen.clear()
                 log("Semua task tersaring seen, seen direset, ambil ulang sekali...")
-                countdown(random.randint(20, 45), "Jeda sebelum ambil ulang")
+                countdown(between_delay(), "Jeda sebelum ambil ulang")
                 continue
             return
         task = rows[0]
@@ -1040,20 +1275,20 @@ def run_cookie_mode(cfg, max_tasks):
         attempted += 1
         act = task["action"]
         log(f"Task {act} reward ${task.get('reward')} id {task['id']}")
-        countdown(random.randint(5, 15), "Jeda sebelum ambil task")
+        countdown(random.randint(*PRE_TASK_DELAY), "Jeda sebelum ambil task")
         body = {"social_account_id": acct["id"]} if acct else {}
         try:
             start = pr.post(f"https://pr.social/api/tasks/{task['id']}/start",
                             json=body, timeout=30)
         except Exception as e:
             log(f"Start task {task['id']} GAGAL: {type(e).__name__}: {e}")
-            countdown(random.randint(30, 90), "Start gagal, jeda sebelum task berikutnya")
+            countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
             continue
         log(f"Start HTTP {start.status_code}: {start.text[:400]}")
         if start.status_code != 200:
             log(f"Task {task['id']} tidak jadi diambil (start HTTP "
                 f"{start.status_code}), lanjut task berikutnya.")
-            countdown(random.randint(30, 90), "Start gagal, jeda sebelum task berikutnya")
+            countdown(between_delay(), "Start gagal, jeda sebelum task berikutnya")
             continue
         try:
             detail = start.json()
@@ -1063,7 +1298,7 @@ def run_cookie_mode(cfg, max_tasks):
         urls = re.findall(r'https?://(?:www\.)?instagram\.com/[^"\s]+', blob)
         target = task.get("target") or (urls[0] if urls else "")
         log(f"Target: {target}")
-        countdown(random.randint(*PRE_ACTION_DELAY),
+        countdown(action_delay(),
                   "Jeda manusiawi sebelum aksi Instagram")
         ok, err = False, None
         log(f"Mengeksekusi IG {act} ke {target} ...")
@@ -1123,10 +1358,10 @@ def run_cookie_mode(cfg, max_tasks):
             user_id=getattr(ig, "last_uid", None) if act == "follow" else None)
         if not ok:
             _cancel_task(pr, task["id"])
-            countdown(random.randint(*DELAYS.get(act, (60, 120))),
+            countdown(between_delay(),
                       "Jeda antar task")
             continue
-        countdown(random.randint(*CHECK_DELAY), "Tunggu sebelum check")
+        countdown(action_delay(), "Tunggu sebelum check")
         try:
             check = pr.post(f"https://pr.social/api/tasks/{task['id']}/api-check",
                             json={}, timeout=30)
@@ -1140,7 +1375,7 @@ def run_cookie_mode(cfg, max_tasks):
         log(f"Task {task['id']} selesai ({done}/{max_tasks}). "
             f"Kuota: {quota.summary()}")
         if done < max_tasks:
-            countdown(random.randint(*DELAYS.get(act, (60, 120))),
+            countdown(between_delay(),
                       "Jeda antar task")
     log(f"Mode cookie selesai. Task dikerjakan: {done}")
 
@@ -1241,6 +1476,10 @@ def _main_inner():
     args = ap.parse_args()
     if args.demo_panel:
         show_warning()
+        show_main_menu(load_config())
+        log("Task follow reward $0.0019 id contoh")
+        log("Eksekusi IG: OK")
+        log("Contoh log gagal: Eksekusi IG: GAGAL (contoh)")
         show_task_panel(tugas="Instagram Follow", reward=0.0019,
                         link="https://www.instagram.com/contoh/",
                         username="contoh", status="queued", eligible=True,
@@ -1254,24 +1493,26 @@ def _main_inner():
         input("Enter untuk keluar...")
         return
     if not (args.setup or args.cookie_live or args.web_tasks or args.discover or args.live):
-        print()
-        print("=== Bot PR.SOCIAL ===")
-        print("1. Setup (isi username + cookie)")
-        print("2. Jalan mode cookie (3 task)")
-        print("3. Jalan mode cookie (tanpa batas)")
-        pilih = input("Pilih 1/2/3: ").strip()
-        if pilih == "1":
-            run_setup()
-            input("Setup selesai. Enter untuk keluar, lalu buka lagi dan pilih 2...")
-            return
-        if pilih in ("2", "3"):
-            cfg = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
-            run_cookie_mode(cfg, 3 if pilih == "2" else 9999)
-            input("Selesai. Enter untuk keluar...")
-            return
-        print("Pilihan tidak dikenal.")
-        input("Enter untuk keluar...")
-        return
+        while True:
+            show_main_menu(load_config())
+            pilih = input(_ansi("bold", _ansi("cyan",
+                          "Pilih 1/2/3/4/0: "))).strip()
+            if pilih == "1":
+                run_setup()
+                print(_ansi("green",
+                            "Setup selesai. Lanjut pilih 2 untuk jalan."))
+                continue
+            if pilih in ("2", "3"):
+                run_cookie_mode(load_config(),
+                                3 if pilih == "2" else 9999)
+                input("Selesai. Enter untuk keluar...")
+                return
+            if pilih == "4":
+                edit_delays_menu()
+                continue
+            if pilih in ("0", "q", "keluar"):
+                return
+            print(_ansi("red", "Pilihan tidak dikenal, pilih 1/2/3/4/0."))
     if args.setup:
         run_setup()
         return
@@ -1347,7 +1588,9 @@ def _main_inner():
                 time.sleep(20)
                 log(f"Status confirm sesudah like: {api.confirm_state(username)}")
 
+    apply_delays(cfg)
     show_warning()
+    log(f"Jeda dipakai: {delays_summary()}")
     quota = begin_run(cfg)
     target = args.max_tasks or random.randint(cfg.get("daily_target_min", 50),
                             cfg.get("daily_target_max", 80))
@@ -1372,7 +1615,7 @@ def _main_inner():
             for order in got.get("orders", []):
                 kind = svc["action"]
                 tgt = target_username(order.get("url", ""))
-                countdown(random.randint(*PRE_ACTION_DELAY),
+                countdown(action_delay(),
                           "Jeda manusiawi sebelum aksi Instagram")
                 try:
                     if kind == "follow" and tgt:
@@ -1390,7 +1633,7 @@ def _main_inner():
                            "Jangan jalan lagi sebelum cooldown/ganti IP.")
                     return
                 if ok:
-                    countdown(random.randint(*CHECK_DELAY),
+                    countdown(action_delay(),
                               "Tunggu sebelum report")
                     res = api.report(order["order_id"], order["account"])
                     quota.record(kind)
@@ -1421,7 +1664,7 @@ def _main_inner():
                         detail_label="Following" if kind == "follow" else "Liked",
                         detail_value=False)
                 if done < target:
-                    countdown(random.randint(*DELAYS.get(kind, (60, 120))),
+                    countdown(between_delay(),
                               "Jeda antar task")
                 if done and done % REST_EVERY == 0 and done < target:
                     notify(f"Bot PR.SOCIAL istirahat {REST_SECONDS // 60} menit "
@@ -1443,6 +1686,7 @@ def _pause_exit():
         pass
 
 def main():
+    _enable_windows_ansi()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
