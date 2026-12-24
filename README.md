@@ -110,6 +110,24 @@ python bot.py --live     # eksekusi beneran
   username IG, ringkasan task, dan baris log tersensor. Cookie,
   token Telegram, dan API key TIDAK PERNAH ikut. Matikan di
   menu 7 atau "send_logs": false di config.json.
+- Pilihan task + multi akun (exe-v13): menu 8 "Pilihan task"
+  nyala/matikan follow/like/comment, default follow+like NYALA
+  dan comment mati, tersimpan di config.json "task_types",
+  berlaku mode cookie dan API (comment memang tidak tersedia
+  lewat API resmi). Menu utama menampilkan akun aktif, pilihan
+  task, dan kuota akun aktif.
+- Menu 9 "Akun (multi akun)": daftar profil, pilih akun aktif,
+  tambah akun baru, hapus profil. Tiap akun punya cookie IG dan
+  pr.social terpisah di accounts/<username>/, User-Agent sendiri
+  yang konsisten, API token sendiri, dan kuota harian terpisah
+  (daily_state_<username>.json). Setup akun baru tetap lewat
+  file cookie .txt di folder EXE atau drag file ke jendela CMD.
+  Saat menu 2/3 dipilih dan akun lebih dari satu, bot menanyakan
+  akun yang dipakai (Enter = akun aktif). CLI: --account
+  <nomor|username|label>. Config lama satu akun termigrasi
+  otomatis dan tetap memakai ig_cookies.txt/pr_cookies.txt lama,
+  jadi tidak perlu setup ulang. Satu akun jalan bergiliran,
+  bukan bersamaan, dan batas harian/15 task per jam tetap per akun.
 - Jangan pakai akun IG utama. Jangan buka IG manual dari akun yang
   sama selama bot jalan.
 
