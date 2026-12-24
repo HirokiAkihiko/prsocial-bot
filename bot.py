@@ -23,7 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 BASE = _base_dir()
-BOT_VERSION = "exe-v17"
+BOT_VERSION = "exe-v18"
 CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "history.log")
 STATE_PATH = os.path.join(BASE, "daily_state.json")
@@ -313,6 +313,215 @@ def extract_task_page(data):
                 if k in src and k not in pagination:
                     pagination[k] = src[k]
     return page, accounts, rows, pagination
+
+def _looks_like_task_data(data):
+    """Kandidat JSON cadangan hanya diterima bila benar-benar
+    berbentuk data halaman task (ada row task, akun sosial, atau
+    page.list), bukan JSON analytics/konfigurasi acak di halaman."""
+    if not isinstance(data, dict):
+        return False
+    page, accounts, rows, _pag = extract_task_page(data)
+    if rows or accounts:
+        return True
+    return isinstance(page, dict) and isinstance(
+        page.get("list"), (list, dict)) and bool(page.get("list"))
+
+def parse_task_page_data(text):
+    """Data halaman task dari HTML /tasks. Jalur utama cab-data
+    (terbukti); cadangan bila bentuk halaman berubah sesekali:
+    script JSON lain (id/type berbau data), atribut data-page/
+    data-props/dll, dan window.<nama> = {...}. Kandidat cadangan
+    wajib lolos _looks_like_task_data, tidak menebak berlebihan."""
+    data = parse_cab_data(text)
+    if data is not None:
+        return data
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    for src in (text, _html.unescape(text)):
+        # <script id="...data..."> / type="application/json"
+        for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>",
+                             src, re.S | re.I):
+            attrs, body = m.group(1).lower(), m.group(2).strip()
+            if not body or len(body) > 3000000:
+                continue
+            if not ("json" in attrs or any(
+                    k in attrs for k in ("data", "state", "props",
+                                         "page", "cab", "initial"))):
+                continue
+            brace = min([i for i in (body.find("{"), body.find("["))
+                         if i >= 0], default=-1)
+            if brace < 0:
+                continue
+            try:
+                cand, _ = decoder.raw_decode(body[brace:])
+            except ValueError:
+                continue
+            if isinstance(cand, list):
+                cand = {"page": {"list": {"rows": cand}}}
+            if _looks_like_task_data(cand):
+                return cand
+        # Atribut data-* berisi JSON (gaya Inertia data-page="...")
+        for m in re.finditer(
+                r"""data-(?:page|props|cab|tasks|initial|state)"""
+                r"""\s*=\s*(["'])(.*?)\1""", src, re.S | re.I):
+            raw = _html.unescape(m.group(2)).strip()
+            if not raw.startswith(("{", "[")):
+                continue
+            try:
+                cand, _ = decoder.raw_decode(raw)
+            except ValueError:
+                continue
+            if isinstance(cand, list):
+                cand = {"page": {"list": {"rows": cand}}}
+            if _looks_like_task_data(cand):
+                return cand
+        # window.<namaData> = {...};
+        for m in re.finditer(r"window\.([A-Za-z_$][\w$]*)\s*=\s*",
+                             src):
+            if not any(k in m.group(1).lower() for k in
+                       ("data", "state", "page", "cab", "props",
+                        "initial")):
+                continue
+            brace = src.find("{", m.end(), m.end() + 8)
+            if brace < 0:
+                continue
+            try:
+                cand, _ = decoder.raw_decode(src[brace:])
+            except ValueError:
+                continue
+            if _looks_like_task_data(cand):
+                return cand
+    return None
+
+def page_title(text):
+    m = re.search(r"<title[^>]*>(.*?)</title>", text or "",
+                  re.S | re.I)
+    return clean_one_line(m.group(1), 80) if m else "-"
+
+def login_page_signs(text, url=""):
+    """Tanda halaman login pr.social. Kuat: URL akhir /login,
+    field password, form action login. Judul saja tidak cukup
+    (halaman task normal bisa memuat kata login di menu)."""
+    body = (text or "")[:200000]
+    low = body.lower()
+    signs = []
+    path = re.sub(r"^https?://[^/]+", "", str(url or ""))
+    if re.match(r"/login\b", path):
+        signs.append("url-login")
+    if re.search(r"<input[^>]+type\s*=\s*[\"']password[\"']", low):
+        signs.append("field-password")
+    if re.search(r"<form[^>]+action\s*=\s*[\"'][^\"']*login", low):
+        signs.append("form-login")
+    if "not-logged-in" in low[:8000]:
+        signs.append("not-logged-in")
+    return signs
+
+def task_page_diag(r, text):
+    """Diagnostik satu baris saat daftar task gagal dibaca, buat
+    log layar + history.log + log server: status, ukuran badan,
+    encoding, URL akhir, judul, tanda login, potongan awal badan
+    yang sudah dibersihkan dari tag dan disensor."""
+    try:
+        ctype = r.headers.get("Content-Type") or "-"
+        cenc = r.headers.get("Content-Encoding") or "-"
+    except Exception:
+        ctype = cenc = "-"
+    body = text or ""
+    signs = login_page_signs(body, getattr(r, "url", ""))
+    return (f"status={r.status_code} bytes={len(body.encode('utf-8', 'replace'))} "
+            f"content-type={clean_one_line(ctype, 40)} "
+            f"encoding={clean_one_line(cenc, 20)} "
+            f"url={clean_one_line(getattr(r, 'url', '-'), 80)} "
+            f"judul={page_title(body)!r} "
+            f"tanda-login={','.join(signs) or '-'} "
+            f"awal={clean_one_line(body, 180)!r}")
+
+def response_body_text(r):
+    """Teks badan respons, dengan decode cadangan bila server
+    mengirim brotli/gzip yang tidak ter-decode library (badan
+    sampah terkompresi adalah sebab cab-data 'tidak ketemu'
+    sesekali walau status 200)."""
+    text = getattr(r, "text", "") or ""
+    content = getattr(r, "content", b"") or b""
+    try:
+        cenc = (r.headers.get("Content-Encoding") or "").lower()
+    except Exception:
+        cenc = ""
+    raw = None
+    try:
+        if "br" in cenc and content:
+            import brotli
+            raw = brotli.decompress(content)
+        elif content[:2] == b"\x1f\x8b":
+            import gzip
+            raw = gzip.decompress(content)
+    except Exception:
+        raw = None
+    if raw:
+        decoded = raw.decode("utf-8", "replace")
+        if "cab-data" in decoded or len(decoded) > len(text):
+            return decoded
+    return text
+
+_TASK_PAGE_HEADERS = {
+    "Accept": ("text/html,application/xhtml+xml,application/xml;"
+               "q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"),
+    "sec-fetch-dest": "document",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-site": "same-origin",
+    "sec-fetch-user": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+def fetch_task_page(pr, url):
+    """Ambil satu halaman daftar task dengan retry. Bentuk halaman
+    pr.social berubah-ubah sesekali (client v17: status 200 tapi
+    cab-data tidak ketemu, padahal di browser tampil normal), jadi
+    jangan menyerah sekali gagal: coba ulang URL yang sama, lalu
+    varian sah (trailing slash / ?page=1), jeda pendek antar
+    percobaan. Kembalikan (data, kind, diag): kind ok/auth/rate/
+    fail. auth = halaman login/401/403, cookie pr.social mati,
+    dibedakan dari halaman task tanpa data."""
+    variants = [url, url]
+    if url == "https://pr.social/tasks":
+        variants += ["https://pr.social/tasks/",
+                     "https://pr.social/tasks?page=1"]
+    else:
+        variants += [url, url]
+    diag = "-"
+    for attempt, try_url in enumerate(variants, 1):
+        try:
+            r = pr.get(try_url, timeout=30,
+                       headers=dict(_TASK_PAGE_HEADERS))
+        except Exception as e:
+            diag = f"jaringan {type(e).__name__}: {e}"
+            log(f"Ambil daftar task percobaan {attempt}/"
+                f"{len(variants)} gagal: {diag}")
+            if attempt < len(variants):
+                time.sleep(random.uniform(2, 4))
+            continue
+        text = response_body_text(r)
+        if r.status_code in (401, 403):
+            return None, "auth", task_page_diag(r, text)
+        data = parse_task_page_data(text) \
+            if r.status_code == 200 else None
+        if data is not None:
+            if attempt > 1:
+                log(f"Daftar task terbaca pada percobaan {attempt} "
+                    f"({try_url}).")
+            return data, "ok", task_page_diag(r, text)
+        diag = task_page_diag(r, text)
+        signs = login_page_signs(text, getattr(r, "url", ""))
+        if signs and r.status_code == 200:
+            return None, "auth", diag
+        log(f"Ambil daftar task percobaan {attempt}/"
+            f"{len(variants)} belum terbaca: {diag}")
+        if attempt < len(variants):
+            time.sleep(random.uniform(5, 10)
+                       if r.status_code == 429
+                       else random.uniform(2, 4))
+    return None, "fail", diag
 
 def pagination_next(pagination, fetched_pages):
     """URL halaman berikutnya atau None. Hanya mengikuti petunjuk
@@ -739,6 +948,7 @@ _SECRET_PATTERNS = [
     (re.compile(r"(?i)\b(sessionid|csrftoken|ds_user_id|mid|ig_did|datr|"
                 r"rur|shbid|shbts|laravel_session|xsrf-token|"
                 r"remember_web(?:_\w+)?|cf_clearance|__cf_bm|phpsessid|"
+                r"csrf[-_]?token|_token|access_token|refresh_token|"
                 r"auth_token|api_token|telegram_bot_token|password|"
                 r"cookie)\s*[:=]\s*[^\s;,\"]+"), r"\1=<disensor>"),
     (re.compile(r"\bprsa_[A-Za-z0-9_\-]{8,}"), "prsa_<disensor>"),
@@ -1802,7 +2012,27 @@ def client_hints(ua):
         hints["sec-ch-ua-platform"] = '"macOS"'
     return hints
 
-def _ordered_browser_headers(ua, referer, fingerprint=None):
+_BROTLI_OK = None
+
+def _accept_encoding(tls_mode=""):
+    """Accept-Encoding yang benar-benar bisa di-decode sesi ini.
+    Mengiklankan 'br' tanpa decoder brotli (requests polos di EXE)
+    membuat server sesekali mengirim badan terkompresi yang tidak
+    terbaca: status 200 tapi cab-data 'tidak ketemu' (client v17).
+    curl_cffi men-decode sendiri, jadi 'br' aman di sana."""
+    global _BROTLI_OK
+    if "curl_cffi" in str(tls_mode or ""):
+        return "gzip, deflate, br"
+    if _BROTLI_OK is None:
+        try:
+            import brotli  # noqa: F401
+            _BROTLI_OK = True
+        except Exception:
+            _BROTLI_OK = False
+    return "gzip, deflate, br" if _BROTLI_OK else "gzip, deflate"
+
+def _ordered_browser_headers(ua, referer, fingerprint=None,
+                             tls_mode=""):
     """Header dengan urutan seperti Chrome Android asli: Client
     Hints dulu, lalu User-Agent, Accept, Referer, encoding,
     bahasa. requests/urllib3 mengirim header mengikuti urutan
@@ -1822,7 +2052,7 @@ def _ordered_browser_headers(ua, referer, fingerprint=None):
                          "image/apng,*/*;q=0.8")
     if referer:
         headers["Referer"] = referer
-    headers["Accept-Encoding"] = "gzip, deflate, br"
+    headers["Accept-Encoding"] = _accept_encoding(tls_mode)
     headers["Accept-Language"] = fp.get(
         "accept_language", "id-ID,id;q=0.9,en;q=0.8")
     return headers
@@ -1876,7 +2106,8 @@ def session_with(cookies, referer, ua=None, fingerprint=None):
     ua = ua or (fingerprint or {}).get("user_agent") or UA
     s = _make_session(fingerprint)
     if fingerprint:
-        headers = _ordered_browser_headers(ua, referer, fingerprint)
+        headers = _ordered_browser_headers(ua, referer, fingerprint,
+                                           tls_mode=getattr(s, "_tls_mode", ""))
         try:
             s.headers.clear()
         except Exception:
@@ -1884,8 +2115,11 @@ def session_with(cookies, referer, ua=None, fingerprint=None):
         s.headers.update(headers)
     else:
         headers = {"User-Agent": ua, "Referer": referer,
+                   "Accept": ("text/html,application/xhtml+xml,"
+                              "application/xml;q=0.9,*/*;q=0.8"),
                    "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
-                   "Accept-Encoding": "gzip, deflate, br"}
+                   "Accept-Encoding": _accept_encoding(
+                       getattr(s, "_tls_mode", ""))}
         headers.update(client_hints(ua))
         s.headers.update(headers)
     for k, v in cookies.items():
@@ -2305,7 +2539,8 @@ class Instagram:
             h["Accept"] = "*/*"
             if referer:
                 h["Referer"] = referer
-            h["Accept-Encoding"] = "gzip, deflate, br"
+            h["Accept-Encoding"] = _accept_encoding(
+                getattr(self.s, "_tls_mode", ""))
             h["Accept-Language"] = self.fingerprint.get(
                 "accept_language", "id-ID,id;q=0.9,en;q=0.8")
             h["sec-fetch-dest"] = "empty"
@@ -2975,12 +3210,10 @@ def discover_web_endpoints(pr_cookies, ua, fingerprint=None):
 def web_tasks_dump(pr_cookies, ua, fingerprint=None):
     s = session_with(pr_cookies, "https://pr.social/tasks", ua,
                      fingerprint=fingerprint)
-    r = s.get("https://pr.social/tasks", timeout=30)
-    m = re.search(r'id="cab-data">(\{.*?\})</script>', r.text, re.S)
-    if not m:
-        print("cab-data tidak ketemu,", summarize_response(r.status_code, r.text, r.headers))
+    data, kind, diag = fetch_task_page(s, "https://pr.social/tasks")
+    if data is None:
+        print(f"daftar task tidak terbaca (kind={kind}):", diag)
         return
-    data = json.loads(m.group(1))
     def walk(obj, path="page", depth=0):
         if depth > 4:
             return
@@ -3054,27 +3287,19 @@ def run_cookie_mode(cfg, max_tasks):
         fetched = 0
         merged_ids = set()
         while url:
-            try:
-                r = pr.get(url, timeout=30)
-            except Exception as e:
-                log(f"Gagal ambil daftar task: {type(e).__name__}: {e}")
-                return
+            data, kind, diag = fetch_task_page(pr, url)
             fetched += 1
-            if r.status_code in (401, 403):
-                log(f"Halaman task HTTP {r.status_code}: cookie "
-                    "pr.social kemungkinan kedaluwarsa. Berhenti, "
-                    "login ulang dan ekspor cookie baru.")
+            if kind == "auth":
+                log("Halaman task adalah halaman login / ditolak "
+                    f"auth ({diag}): cookie pr.social kedaluwarsa. "
+                    "Berhenti, login ulang dan ekspor cookie baru.")
                 if _RUN_STATS is not None:
                     _RUN_STATS["stopped"] = "cookie pr.social kedaluwarsa"
                 return
-            data = parse_cab_data(r.text)
             if data is None:
-                loginish = ("login" in r.text.lower()[:4000]
-                            or "/login" in str(getattr(r, "url", "")))
-                log(f"Gagal ambil daftar task, status {r.status_code}"
-                    + (" (terlihat halaman login, cookie pr.social "
-                       "kedaluwarsa)" if loginish else
-                       " (cab-data tidak ketemu)"))
+                log("Gagal ambil daftar task sesudah beberapa "
+                    "percobaan, halaman task tanpa data terbaca "
+                    f"({diag})")
                 if _RUN_STATS is not None:
                     _RUN_STATS["stopped"] = "daftar task tidak terbaca"
                 return
